@@ -1,5 +1,42 @@
 namespace backend.migrations
 
 pub fn versions() -> Vec<sql.Migration> {
-    [sql.Migration { version: 1, name: "thread_schema", up: "CREATE SCHEMA thread;" }]
+    [
+        sql.Migration { version: 1, name: "thread_schema", up: "CREATE SCHEMA thread;" },
+        sql.Migration { version: 2, name: "create_users", up: """
+            CREATE TABLE thread.users (
+                id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+                email text COLLATE "C" NOT NULL UNIQUE,
+                password_hash text NOT NULL,
+                display_name text NOT NULL,
+                email_verified_at timestamptz,
+                created_at timestamptz NOT NULL DEFAULT statement_timestamp(),
+                updated_at timestamptz NOT NULL DEFAULT statement_timestamp(),
+                CONSTRAINT users_canonical_email CHECK (
+                    octet_length(email) <= 254 AND email = lower(email)
+                    AND email ~ '^[!-?A-~]+@[!-?A-~]+$'
+                ),
+                CONSTRAINT users_password_hash_format CHECK (left(password_hash, 10) = '$$argon2id$$'),
+                CONSTRAINT users_display_name_not_blank CHECK (btrim(display_name) <> ''),
+                CONSTRAINT users_updated_after_creation CHECK (updated_at >= created_at)
+            );
+            """ },
+        sql.Migration { version: 3, name: "create_sessions", up: """
+            CREATE TABLE thread.sessions (
+                id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+                user_id uuid NOT NULL REFERENCES thread.users (id) ON DELETE CASCADE,
+                token_hash bytea NOT NULL UNIQUE,
+                created_at timestamptz NOT NULL DEFAULT statement_timestamp(),
+                expires_at timestamptz NOT NULL,
+                last_seen_at timestamptz NOT NULL DEFAULT statement_timestamp(),
+                revoked_at timestamptz,
+                user_agent text,
+                CONSTRAINT sessions_token_hash_size CHECK (octet_length(token_hash) = 32),
+                CONSTRAINT sessions_expiration_order CHECK (expires_at > created_at),
+                CONSTRAINT sessions_last_seen_order CHECK (last_seen_at >= created_at),
+                CONSTRAINT sessions_revocation_order CHECK (revoked_at >= created_at)
+            );
+            CREATE INDEX sessions_user_id_idx ON thread.sessions (user_id);
+            """ },
+    ]
 }

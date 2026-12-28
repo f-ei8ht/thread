@@ -1,0 +1,29 @@
+namespace backend.auth
+
+priv fn create_session(user_id: str, token_hash: [u8; 32], user_agent: Option<str>) -> Session needs { sql.Db } fails { sql.Error } {
+    let agent = match user_agent {
+        .Some(value) => sql.text(value),
+        .None => sql.null(),
+    }
+    sql.query_one<Session>("""
+        INSERT INTO thread.sessions (user_id, token_hash, expires_at, user_agent)
+        VALUES ($1, $2, statement_timestamp() + interval '720 hours', $3)
+        RETURNING id, user_id, created_at, expires_at, last_seen_at, user_agent
+        """, [sql.text(user_id), sql.bytes(token_hash), agent])?
+}
+
+priv fn find_active_session(token_hash: [u8; 32]) -> Option<Session> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<Session>("""
+        SELECT id, user_id, created_at, expires_at, last_seen_at, user_agent
+        FROM thread.sessions
+        WHERE token_hash = $1 AND revoked_at IS NULL AND expires_at > statement_timestamp()
+        """, [sql.bytes(token_hash)])?
+}
+
+priv fn revoke_session(user_id: str, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let affected = sql.exec("""
+        UPDATE thread.sessions SET revoked_at = greatest(created_at, statement_timestamp())
+        WHERE user_id = $1 AND id = $2 AND revoked_at IS NULL
+        """, [sql.text(user_id), sql.text(id)])?
+    affected == 1
+}

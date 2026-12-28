@@ -1,0 +1,119 @@
+namespace backend.users
+
+priv const TEST_HASH: str = r"$argon2id$fixture"
+
+test "email normalization trims and folds only ASCII case" {
+    assert normalize_email("\t A.LiAs+TAG@Example.Test \n") == "a.lias+tag@example.test"
+    assert normalize_email("É@EXAMPLE.TEST") == "É@example.test"
+}
+
+priv fn test_key() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.Uuid.v4()?.text()
+}
+
+@tag("postgres")
+test "users persist canonical identity and keep credentials separate" {
+    provide {
+        std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+    } {
+        provide { sql.pg.Open(backend.config.database()?) } {
+            let key = test_key()?
+            let email = "$key@example.test"
+            let input = " \t$key@EXAMPLE.TEST "
+            let name = "O'Neil $key"
+            let created = create(input, TEST_HASH, name)?
+            assert created.email == email
+            assert created.display_name == name
+            assert created.email_verified_at.is_none()
+            assert created.created_at == created.updated_at
+            let .Some(found) = find_by_id(created.id)? else { assert false; return }
+            assert found.id == created.id && found.email == email && found.display_name == name
+            let .Some(credentials) = find_credentials(input)? else { assert false; return }
+            assert credentials.id == created.id
+            let hash_matches = credentials.password_hash == TEST_HASH
+            assert hash_matches
+            assert (try create(email, TEST_HASH, "Duplicate")) is .Err(.UniqueViolation)
+            assert (try create("$key@other.test", "fixture-without-phc-prefix", name)) is .Err(.Constraint)
+            assert (try create("$key@bad@address.test", TEST_HASH, name)) is .Err(.Constraint)
+        }
+    }
+}
+
+@tag("postgres")
+test "failed user transaction rolls back the first insert" {
+    provide {
+        std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+    } {
+        provide { sql.pg.Open(backend.config.database()?) } {
+            let key = test_key()?
+            let result = try sql.tx() { mut tx =>
+                provide { sql.InTx(tx.id()) } {
+                    let _ = create("$key@example.test", TEST_HASH, "First")?
+                    let _ = create("$key@EXAMPLE.TEST", TEST_HASH, "Duplicate")?
+                }
+            }
+            assert result is .Err(.UniqueViolation)
+            assert find_credentials("$key@example.test")?.is_none()
+        }
+    }
+}
+
+priv fn insert_duplicate(latch: std.sync.Latch, key: str) -> bool needs { sql.Db } {
+    if !latch.wait_timeout(std.time.seconds(4)) { return false }
+    let result = try create("$key@EXAMPLE.TEST", TEST_HASH, "Concurrent duplicate")
+    result is .Err(.UniqueViolation)
+}
+
+priv fn duplicate_is_waiting() -> bool needs { sql.Db } fails { sql.Error } {
+    sql.scalar<bool>("""
+        SELECT EXISTS (
+            SELECT 1 FROM pg_locks AS held
+            JOIN pg_locks AS waiting ON waiting.transactionid = held.transactionid
+            WHERE held.pid = pg_backend_pid() AND held.granted AND NOT waiting.granted
+              AND held.locktype = 'transactionid' AND waiting.locktype = 'transactionid'
+        )
+        """, [])?
+}
+
+priv fn insert_and_observe_duplicate(ready: std.sync.Latch, key: str) -> bool needs { sql.Db, std.tasks.Tasks } fails { sql.Error, std.tasks.Cancelled } {
+    sql.tx() { mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            let _ = create("$key@example.test", TEST_HASH, "Winning account")?
+            ready.count_down()
+            let waiting = false
+            for _ in 0..150 {
+                if duplicate_is_waiting()? {
+                    waiting = true
+                    break
+                }
+                std.tasks.sleep(std.time.millis(10))?
+            }
+            waiting
+        }
+    }?
+}
+
+@tag("postgres")
+test "concurrent normalized duplicate waits then fails uniqueness" {
+    provide {
+        std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let config = backend.config.database()?
+        config.max_size = 2
+        provide { sql.pg.Open(config) } {
+            let key = test_key()?
+            let ready = std.sync.Latch.new(1)
+            scope {
+                let contender = fork { insert_duplicate(ready, key) }
+                let observed_wait: Option<bool> = try insert_and_observe_duplicate(ready, key)
+                assert std.tasks.Task.join_ok(move contender)
+                assert observed_wait is .Some(true)
+            }
+            assert sql.scalar<i64>("SELECT count(*) FROM thread.users WHERE email = $1", [sql.text("$key@example.test")])? == 1
+        }
+    }
+}

@@ -24,7 +24,7 @@ Compose runs only PostgreSQL, using the pinned `postgres:19.0-trixie` image and 
 
 Run `docker compose -f compose.dev.yaml down` from the project root to stop and remove the container while retaining the volume. Adding `-v` deletes the data. Credentials in `.env` apply when PostgreSQL initializes a fresh volume, not when it opens an existing one. Do not attach an older PostgreSQL major version's volume to this setup.
 
-`blood run -- migrate` applies the initial schema on a fresh database. A rerun should report `Applied 0 migration(s)`. An earlier build attempted to reapply a recorded migration; the current development and release binaries repeatedly returned zero against fresh PostgreSQL 19 databases. CI checks this behavior explicitly.
+`blood run -- migrate` applies the `thread` schema, users and sessions tables. Authentication endpoints are not implemented. If no migrations are pending, the command reports `Applied 0 migration(s)`.
 
 In another terminal:
 
@@ -67,7 +67,7 @@ blood --frozen check
 blood --frozen lint
 ```
 
-Source lives in responsibility-based directories (`app/`, `config/`, `server/`, `database/`, `migrations/`, and `modules/`). Unit tests live beside their code; cross-component tests live in `tests/integration/`. Choose a build profile; both write the same executable under the ignored `build/` directory:
+Source lives in responsibility-based directories (`app/`, `config/`, `server/`, `database/`, `migrations/`, and `modules/`). Unit and repository tests live beside their code; cross-component tests live in `tests/integration/`. Choose a build profile; both write the same executable under the ignored `build/` directory:
 
 ```sh
 mkdir -p build
@@ -78,11 +78,11 @@ blood --frozen build --release -o build/thread-backend
 
 Run the binary with `./build/thread-backend`. The release profile changes how the binary is built; it does not make this localhost-only setup production-ready.
 
-`--frozen` uses the existing lockfile and package cache without fetching. Keep `package.blood` and `package.lock` together; run `blood pkg lock` when intentionally changing dependencies. Offline tests exercise routing, configuration and logging in-process. To run the PostgreSQL test, export the development database settings from the project root and start a disposable Compose database. Then run `BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --tag postgres` from `backend/`. It uses a temporary table and verifies parameter binding, commit, rollback, constraint mapping, and connection reuse. To smoke-test the release binary, run `python3 tests/integration/release_smoke.py build/thread-backend` from `backend/` while the disposable database is up. `blood lint --fix --dry-run` previews lint fixes; this release does not expose a standalone `blood fmt` command. See [ARCHITECTURE.md](ARCHITECTURE.md) for layout, test placement, and the PostgreSQL feasibility results.
+`--frozen` uses the existing lockfile and package cache without fetching. Keep `package.blood` and `package.lock` together; run `blood pkg lock` when intentionally changing dependencies. Offline tests exercise routing, configuration and logging in-process. For PostgreSQL tests, export the database settings for a disposable Compose instance with its own empty volume. From `backend/`, run `blood --frozen run -- migrate`, then `BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --tag postgres`. The suite writes fixture users and sessions, so never point it at a database you want to keep. Coverage includes parameter binding, constraints, rollback, concurrent duplicate account creation, expiry and revocation. To smoke-test the release binary, run `python3 tests/integration/release_smoke.py build/thread-backend` from `backend/` while the disposable database is up. `blood lint --fix --dry-run` previews lint fixes; this release does not expose a standalone `blood fmt` command. See [ARCHITECTURE.md](ARCHITECTURE.md) for module boundaries and database design.
 
 ## CI and security
 
-[Backend CI](../.github/workflows/backend.yml) installs Blood 0.0.25, checks frozen dependencies, builds both profiles, and uses a fresh PostgreSQL 19 volume. It checks that rerunning migrations is a no-op. The constituent commands passed locally; a hosted Actions run has not been verified. See [SECURITY.md](SECURITY.md) for the capability matrix and authentication blockers.
+[Backend CI](../.github/workflows/backend.yml) installs Blood 0.0.25, checks frozen dependencies, builds both profiles, and uses a fresh PostgreSQL 19 volume. It checks that rerunning migrations is a no-op. See [SECURITY.md](SECURITY.md) for security boundaries and deployment requirements.
 
 ## Agent skill
 

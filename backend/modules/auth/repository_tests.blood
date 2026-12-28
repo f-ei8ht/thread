@@ -1,0 +1,64 @@
+namespace backend.auth
+
+priv fn fixture_digest() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(32)?
+    assert bytes.len() == 32
+    let digest: [u8; 32] = [0u8; 32]
+    for i in 0..32 { digest[i] = bytes[i] }
+    digest
+}
+
+priv fn create_user_fixture(name: str) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let key = std.Uuid.v4()?.text()
+    sql.scalar<str>("""
+        INSERT INTO thread.users (email, password_hash, display_name) VALUES ($1, $2, $3) RETURNING id
+        """, [sql.text("$key@example.test"), sql.text(r"$argon2id$fixture"), sql.text(name)])?
+}
+
+@tag("postgres")
+test "sessions persist digests, enforce ownership, and stop authenticating on expiry or revocation" {
+    provide {
+        std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+    } {
+        provide { sql.pg.Open(backend.config.database()?) } {
+            let user_id = create_user_fixture("Owner")?
+            let other_id = create_user_fixture("Other")?
+            let digest = fixture_digest()?
+            let expired = fixture_digest()?
+            let orphan = fixture_digest()?
+            let agent = "fixture'; --"
+            let session = create_session(user_id, digest, .Some(agent.clone()))?
+            assert session.user_id == user_id
+            assert session.created_at == session.last_seen_at
+            assert session.user_agent == .Some(agent)
+            let .Some(active) = find_active_session(digest)? else { assert false; return }
+            assert active.id == session.id && active.user_id == user_id
+            assert sql.scalar<bool>("""
+                SELECT expires_at - created_at = interval '720 hours' AND revoked_at IS NULL
+                FROM thread.sessions WHERE id = $1
+                """, [sql.text(session.id)])?
+            assert (try create_session(other_id, digest, .None)) is .Err(.UniqueViolation)
+            assert (try create_session(std.Uuid.nil().text(), orphan, .None)) is .Err(.ForeignKeyViolation)
+            let invalid = try sql.exec("""
+                INSERT INTO thread.sessions (user_id, token_hash, expires_at)
+                VALUES ($1, $2, statement_timestamp() + interval '1 hour')
+                """, [sql.text(user_id), sql.bytes([1u8])])
+            assert invalid is .Err(.Constraint)
+            let ended = create_session(user_id, expired, .None)?
+            assert ended.user_agent.is_none()
+            let _ = sql.exec("""
+                UPDATE thread.sessions
+                SET created_at = statement_timestamp() - interval '2 hours',
+                    last_seen_at = statement_timestamp() - interval '2 hours', expires_at = statement_timestamp()
+                WHERE id = $1
+                """, [sql.text(ended.id)])?
+            assert find_active_session(expired)?.is_none()
+            assert !revoke_session(other_id, session.id)?
+            assert find_active_session(digest)?.is_some()
+            assert revoke_session(user_id, session.id)?
+            assert !revoke_session(user_id, session.id)?
+            assert find_active_session(digest)?.is_none()
+        }
+    }
+}

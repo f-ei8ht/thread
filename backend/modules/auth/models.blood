@@ -1,0 +1,11 @@
+namespace backend.auth
+
+@derive(sql.Row)
+priv struct Session {
+    priv id: str,
+    priv user_id: str,
+    priv created_at: str,
+    priv expires_at: str,
+    priv last_seen_at: str,
+    priv user_agent: Option<str>,
+}

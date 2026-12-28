@@ -1,0 +1,25 @@
+namespace backend.users
+
+priv fn normalize_email(email: str) -> str {
+    std.text.ascii_lower_str(email.trim())
+}
+
+priv fn create(email: str, password_hash: str, display_name: str) -> User needs { sql.Db } fails { sql.Error } {
+    sql.query_one<User>("""
+        INSERT INTO thread.users (email, password_hash, display_name)
+        VALUES ($1, $2, $3)
+        RETURNING id, email, display_name, email_verified_at, created_at, updated_at
+        """, [sql.text(normalize_email(email)), sql.text(password_hash), sql.text(display_name)])?
+}
+
+priv fn find_by_id(id: str) -> Option<User> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<User>("""
+        SELECT id, email, display_name, email_verified_at, created_at, updated_at
+        FROM thread.users WHERE id = $1
+        """, [sql.text(id)])?
+}
+
+priv fn find_credentials(email: str) -> Option<Credentials> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<Credentials>("SELECT id, password_hash FROM thread.users WHERE email = $1",
+        [sql.text(normalize_email(email))])?
+}
