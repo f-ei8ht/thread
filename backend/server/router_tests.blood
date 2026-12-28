@@ -1,0 +1,15 @@
+namespace backend.server
+
+test "health endpoint returns ok" {
+    provide { Api.Live, Api.Http.App, http.Call.Loopback } {
+        let client = Api.Http.Client { base: "http://local" }
+        assert client.health()?.status == "ok"
+    }
+}
+
+test "unknown route returns not found" {
+    provide { Api.Live, Api.Http.App } {
+        assert http.call(.Get, "/missing").status == 404
+        assert http.call(.Get, "/healthz").status == 404
+    }
+}

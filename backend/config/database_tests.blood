@@ -1,0 +1,24 @@
+namespace backend.config
+
+test "database uses explicit PostgreSQL settings" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("POSTGRES_USER", "example_user")
+        std.sys.Env.Test.set("POSTGRES_DB", "example_db")
+        std.sys.Env.Test.set("POSTGRES_PASSWORD", "example_password")
+        let config = database()?
+        assert config.pg.user == "example_user"
+        assert config.pg.database == "example_db"
+        assert config.pg.port == 5432
+        assert config.pg.host == "127.0.0.1"
+        std.sys.Env.Test.set("POSTGRES_PASSWORD", "")
+        let invalid = try database()
+        assert invalid.is_err()
+    }
+}
+
+test "database configuration does not fall back to credentials" {
+    provide { std.sys.Env.Empty } {
+        let missing = try database()
+        assert missing.is_err()
+    }
+}

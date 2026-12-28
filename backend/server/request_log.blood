@@ -1,0 +1,17 @@
+namespace backend.server
+
+pub layer RequestLog(level: backend.observability.Level): http.App needs { http.App, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let start = std.perf.now_ns()
+        let id = "req_${std.sync.next_unique_id()}"
+        let answer = http.App.handle(mut req)
+        let route = req.route_pattern() ?? "unmatched"
+        let duration = (std.perf.now_ns() - start) / 1000000
+        backend.observability.request(level, id, http.method_name(req.method()), route, answer.status, duration)
+        answer.with_header("X-Request-ID", id)
+    }
+}

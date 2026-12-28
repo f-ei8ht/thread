@@ -1,0 +1,13 @@
+namespace backend.database
+
+pub fn migrate(migrations: [sql.Migration]) -> u64 needs { sql.Db } fails { sql.Error } {
+    // InTx keeps the transaction lock, ledger operations and nested migration savepoints
+    // on the same physical connection, even when the pool has just one slot.
+    sql.tx_write() { mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            let locked = sql.scalar<bool>("SELECT pg_try_advisory_xact_lock($1::integer, $2::integer)", [sql.int(1953002098), sql.int(1)])?
+            if !locked { fail sql.Error.Busy }
+            sql.migrate(migrations)?
+        }
+    }?
+}

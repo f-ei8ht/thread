@@ -1,0 +1,34 @@
+namespace backend.server
+
+@derive(std.Json)
+priv struct LoggedRequest {
+    priv event: str,
+    priv request_id: str,
+    priv method: str,
+    priv route: str,
+    priv status: u16,
+    priv duration_ms: u64,
+}
+
+test "request IDs correlate with JSON logs without including caller data" {
+    provide { std.sys.Stdio.Capture, Api.Live, Api.Http.App, HttpPolicy(http.CorsConfig {}), RequestLog(.Info) } {
+        let request = http.TestReq.post("/api/v1/validate?token=private-query")
+            .header("X-Request-ID", "caller-id")
+            .header("Authorization", "Bearer private-token")
+            .body_json(r#"{"message":"private-body"}"#)
+        let response = http.call_req(request, http_limits())
+        let missing = http.call_req(http.TestReq.get("/private-path"), http_limits())
+        let text = std.sys.Stdio.Capture.stderr_text()?
+        let lines = text.trim().lines()
+        assert lines.len() == 2
+        assert !text.contains("private-") && !text.contains("caller-id")
+        let first = std.json.decode<LoggedRequest>(lines[0])?
+        let second = std.json.decode<LoggedRequest>(lines[1])?
+        assert first.event == "http.request"
+        assert first.method == "POST" && first.route == "/api/v1/validate" && first.status == 200
+        assert second.route == "unmatched" && second.status == 404
+        assert response.header("X-Request-ID") == .Some(first.request_id)
+        assert missing.header("X-Request-ID") == .Some(second.request_id)
+        assert first.request_id != second.request_id
+    }
+}

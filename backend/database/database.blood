@@ -1,0 +1,5 @@
+namespace backend.database
+
+pub fn available() -> bool needs { sql.Db } {
+    (sql.scalar<i64>("SELECT 1::bigint", []) ?? 0) == 1
+}

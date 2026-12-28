@@ -1,0 +1,32 @@
+namespace backend.config
+
+test "CORS origin is optional and must be a serialized origin" {
+    provide { std.sys.Env.Empty } {
+        assert cors()?.allow_origins.is_empty()
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("CORS_ORIGIN", "http://localhost:3000")
+        assert cors()?.allow_origins[0] == "http://localhost:3000"
+        for origin in ["*", "null", "http://localhost:3000/", "http://localhost:3000?x", ""] {
+            std.sys.Env.Test.set("CORS_ORIGIN", origin)
+            let result = try cors()
+            assert result.is_err()
+        }
+    }
+}
+
+test "port defaults to 8080" {
+    provide { std.sys.Env.Empty } {
+        assert port()? == 8080
+    }
+}
+
+test "port reads and validates PORT" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("PORT", "9090")
+        assert port()? == 9090
+        std.sys.Env.Test.set("PORT", "65536")
+        let result = try port()
+        assert result.is_err()
+    }
+}

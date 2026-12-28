@@ -1,0 +1,79 @@
+namespace backend.observability
+
+@derive(Copy)
+pub enum Level { Debug, Info, Warn, Error }
+
+pub fn Level.parse(value: str) -> Level fails { std.Malformed } {
+    match value {
+        "debug" => .Debug,
+        "info" => .Info,
+        "warn" => .Warn,
+        "error" => .Error,
+        _ => fail std.Malformed { at: 0 },
+    }
+}
+
+priv fn rank(level: Level) -> u8 {
+    match level {
+        .Debug => 0,
+        .Info => 1,
+        .Warn => 2,
+        .Error => 3,
+    }
+}
+
+priv fn label(level: Level) -> str {
+    match level {
+        .Debug => "debug",
+        .Info => "info",
+        .Warn => "warn",
+        .Error => "error",
+    }
+}
+
+@derive(std.Json)
+priv struct Event {
+    priv level: str,
+    priv event: str,
+    priv message: str,
+}
+
+@derive(std.Json)
+priv struct RequestEvent {
+    priv level: str,
+    priv event: str,
+    priv request_id: str,
+    priv method: str,
+    priv route: str,
+    priv status: u16,
+    priv duration_ms: u64,
+}
+
+@derive(std.Json)
+priv struct DatabaseProbe {
+    priv level: str,
+    priv event: str,
+    priv ok: bool,
+    priv duration_ms: u64,
+}
+
+pub fn event(minimum: Level, level: Level, name: str, message: str) needs { std.sys.Stdio } {
+    if rank(level) < rank(minimum) { return }
+    std.sys.Stdio.eprintln(std.json.encode(Event { level: label(level), event: name.clone(), message: message.clone() }))
+}
+
+pub fn request(minimum: Level, id: str, method: str, route: str, status: u16, duration_ms: u64)
+    needs { std.sys.Stdio } {
+    let level = if status >= 500 { Level.Error } else { Level.Info }
+    if rank(level) < rank(minimum) { return }
+    std.sys.Stdio.eprintln(std.json.encode(RequestEvent {
+        level: label(level), event: "http.request", request_id: id.clone(), method: method.clone(),
+        route: route.clone(), status, duration_ms,
+    }))
+}
+
+pub fn database_probe(minimum: Level, ok: bool, duration_ms: u64) needs { std.sys.Stdio } {
+    let level = if ok { Level.Debug } else { Level.Warn }
+    if rank(level) < rank(minimum) { return }
+    std.sys.Stdio.eprintln(std.json.encode(DatabaseProbe { level: label(level), event: "database.probe", ok, duration_ms }))
+}

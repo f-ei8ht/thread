@@ -1,0 +1,26 @@
+namespace backend.server
+
+@derive(std.Json, Eq, Show)
+pub struct ValidationResponse {
+    pub status: str,
+}
+
+@derive(std.Json)
+pub struct ValidationRequest {
+    pub message: str,
+}
+
+@derive(http.Api)
+pub service Api {
+    @http.get(path: "/health")
+    fn health() -> backend.health.Status
+
+    @http.post(path: "/api/v1/validate")
+    @http.body(input)
+    fn validate(input: ValidationRequest) -> ValidationResponse
+}
+
+pub layer Api.Live: Api {
+    fn health() -> backend.health.Status { backend.health.live() }
+    fn validate(input: ValidationRequest) -> ValidationResponse { ValidationResponse { status: "ok" } }
+}

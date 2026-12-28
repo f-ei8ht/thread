@@ -1,0 +1,8 @@
+namespace backend.health
+
+@derive(std.Json, Eq, Show)
+pub struct Status {
+    pub status: str,
+}
+
+pub fn live() -> Status { Status { status: "ok" } }

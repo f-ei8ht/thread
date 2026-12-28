@@ -1,0 +1,69 @@
+namespace backend.app
+
+pub fn run()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals, std.sys.Stdio, std.sys.Env }
+    fails { std.sys.IoError, http.RouteConflict, std.Malformed, sql.Error } {
+    let level = backend.observability.Level.parse(std.sys.Env.var("LOG_LEVEL") ?? "info") catch {
+        std.Malformed { .. } => {
+            backend.observability.event(.Info, .Error, "config.invalid", "LOG_LEVEL must be debug, info, warn, or error")
+            fail std.Malformed { at: 0 }
+        }
+    }
+    let listen_port = backend.config.port() catch {
+        std.Malformed { .. } => {
+            backend.observability.event(level, .Error, "config.invalid", "PORT must be an integer from 1 to 65535")
+            fail std.Malformed { at: 0 }
+        }
+    }
+    let cors = backend.config.cors() catch {
+        std.Malformed { .. } => {
+            backend.observability.event(level, .Error, "config.invalid", "CORS_ORIGIN must be a serialized HTTP(S) origin")
+            fail std.Malformed { at: 0 }
+        }
+    }
+    let db = backend.config.database() catch {
+        std.Malformed { .. } => {
+            backend.observability.event(level, .Error, "config.invalid", "Set POSTGRES_USER, POSTGRES_DB and POSTGRES_PASSWORD")
+            fail std.Malformed { at: 0 }
+        }
+    }
+    let command = std.sys.Env.arg(0)
+    if (command.is_some() && command != .Some("migrate")) || std.sys.Env.arg(1).is_some() {
+        backend.observability.event(level, .Error, "command.invalid", "Usage: thread-backend [migrate]")
+        fail std.Malformed { at: 0 }
+    }
+    backend.observability.event(level, .Debug, "config.loaded", "Configuration validated")
+    provide { sql.pg.Open(db) } {
+        if command is .Some(_) {
+            let applied = backend.database.migrate(backend.migrations.versions()) catch {
+                err => {
+                    backend.observability.event(level, .Error, "database.migration_failed", std.text.show(err))
+                    fail err
+                },
+            }
+            backend.observability.event(level, .Info, "database.migrated", "Applied $applied migration(s)")
+            return
+        }
+        let start = std.perf.now_ns()
+        let ok = backend.database.available()
+        backend.observability.database_probe(level, ok, (std.perf.now_ns() - start) / 1000000)
+        if !ok {
+            backend.observability.event(level, .Error, "database.startup_failed", "PostgreSQL startup probe failed")
+            fail sql.Error.Connection
+        }
+        provide {
+            backend.server.Api.Live,
+            backend.server.Api.Http.App,
+            backend.server.DatabaseReadiness(level),
+            backend.server.HttpPolicy(move cors),
+            backend.server.RequestLog(level),
+        } {
+            backend.server.serve(listen_port, level) catch {
+                err => {
+                    backend.observability.event(level, .Error, "server.failed", "HTTP server could not start or stopped with an error")
+                    fail err
+                },
+            }
+        }
+    }
+}

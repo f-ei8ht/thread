@@ -1,0 +1,14 @@
+namespace backend.observability
+
+test "log level filters and emits JSON lines" {
+    provide { std.sys.Stdio.Capture } {
+        event(.Warn, .Info, "ignored", "not emitted")
+        event(.Warn, .Error, "server.failed", "quotes: \" and newline: \n")
+        let lines = std.sys.Stdio.Capture.stderr_text()?.trim().lines()
+        assert lines.len() == 1
+        let entry = std.json.decode<Event>(lines[0])?
+        assert entry.level == "error"
+        assert entry.event == "server.failed"
+        assert entry.message == "quotes: \" and newline: \n"
+    }
+}

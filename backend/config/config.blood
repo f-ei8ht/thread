@@ -1,0 +1,25 @@
+namespace backend.config
+
+pub fn port() -> u16 needs { std.sys.Env } fails { std.Malformed } {
+    let .Some(raw) = std.sys.Env.var("PORT") else { return 8080 }
+    let value = std.num.parse_u64(raw) catch {
+        std.Overflow { .. } => fail std.Malformed { at: 0 },
+        _ => ?,
+    }
+    if value == 0 || value > 65535 { fail std.Malformed { at: 0 } }
+    value.to_u16()
+}
+
+pub fn cors() -> http.CorsConfig needs { std.sys.Env } fails { std.Malformed } {
+    let .Some(origin) = std.sys.Env.var("CORS_ORIGIN") else { return http.CorsConfig {} }
+    let parsed = http.parse_url(origin) catch { http.BadUrl { .. } => fail std.Malformed { at: 0 } }
+    let scheme = if parsed.scheme is .Https { "https" } else { "http" }
+    let default_port: u16 = if parsed.scheme is .Https { 443 } else { 80 }
+    let canonical = if parsed.port == default_port {
+        "$scheme://${parsed.host}"
+    } else {
+        "$scheme://${parsed.host}:${parsed.port}"
+    }
+    if origin != canonical { fail std.Malformed { at: 0 } }
+    http.CorsConfig { allow_origins: [origin], allow_methods: "POST", allow_headers: "Content-Type" }
+}

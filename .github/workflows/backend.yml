@@ -1,0 +1,65 @@
+name: Backend
+
+on:
+  push:
+    paths: ['backend/**', 'compose.dev.yaml', '.github/workflows/backend.yml']
+  pull_request:
+    paths: ['backend/**', 'compose.dev.yaml', '.github/workflows/backend.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      POSTGRES_USER: thread_ci
+      POSTGRES_DB: thread_ci
+      COMPOSE_PROJECT_NAME: thread-backend-ci
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Install Blood 0.0.25
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.sh -o "$RUNNER_TEMP/blood-install.sh"
+          sh "$RUNNER_TEMP/blood-install.sh" --version 0.0.25
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Check, lint, test, and build
+        working-directory: backend
+        run: |
+          blood --version
+          clang --version
+          blood pkg fetch
+          blood --frozen check
+          blood --frozen lint
+          blood --frozen test --skip-tag postgres
+          mkdir -p build
+          blood --frozen build --dev -o build/thread-dev
+          blood --frozen build --release -o build/thread-backend
+      - name: Configure disposable PostgreSQL
+        run: |
+          password=$(openssl rand -hex 24)
+          echo "::add-mask::$password"
+          echo "POSTGRES_PASSWORD=$password" >> "$GITHUB_ENV"
+      - name: Start PostgreSQL
+        run: docker compose -f compose.dev.yaml up -d --wait
+      - name: Run PostgreSQL integration tests
+        working-directory: backend
+        env:
+          BLOOD_NO_VERDICT_CACHE: '1'
+        run: blood --frozen test --tag postgres
+      - name: Apply initial migration and smoke-test release
+        run: |
+          backend/build/thread-backend migrate
+          docker compose -f compose.dev.yaml down
+          docker compose -f compose.dev.yaml up -d --wait
+          docker compose -f compose.dev.yaml exec -T postgres psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc 'SELECT version FROM schema_migrations ORDER BY version' | grep -Fx 1
+          python3 backend/tests/integration/release_smoke.py backend/build/thread-backend
+      - name: Verify migration rerun is a no-op
+        run: |
+          result=$(backend/build/thread-backend migrate 2>&1) || { printf '%s\n' "$result"; exit 1; }
+          printf '%s\n' "$result" | grep -F 'Applied 0 migration(s)'
+      - name: Remove disposable PostgreSQL
+        if: ${{ always() }}
+        run: docker compose -f compose.dev.yaml down -v

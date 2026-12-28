@@ -1,0 +1,27 @@
+namespace backend.config
+
+priv fn required(name: str) -> str needs { std.sys.Env } fails { std.Malformed } {
+    let .Some(value) = std.sys.Env.var(name) else { fail std.Malformed { at: 0 } }
+    if value.is_empty() { fail std.Malformed { at: 0 } }
+    value
+}
+
+pub fn database() -> sql.pg.PoolConfig needs { std.sys.Env } fails { std.Malformed } {
+    let user = required("POSTGRES_USER")?
+    let name = required("POSTGRES_DB")?
+    let password = required("POSTGRES_PASSWORD")?
+    sql.pg.PoolConfig {
+        pg: pg.Config {
+            host: "127.0.0.1",
+            user,
+            database: name,
+            password,
+            sslmode: .Disable,
+            connect_timeout_ms: 3000,
+            options: "-c statement_timeout=3000 -c lock_timeout=2000",
+            application_name: "thread-backend",
+        },
+        max_size: 4,
+        acquire_timeout_ms: 1000,
+    }
+}

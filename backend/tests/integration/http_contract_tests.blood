@@ -1,0 +1,71 @@
+namespace backend.server
+
+test "v1 decodes and returns JSON" {
+    provide { Api.Live, Api.Http.App, HttpPolicy(http.CorsConfig {}) } {
+        let req = http.TestReq.post("/api/v1/validate").body_json(r#"{"message":"hello"}"#)
+        let res = http.call_req(req, http_limits())
+        assert res.status == 200
+        assert res.json<ValidationResponse>()?.status == "ok"
+    }
+}
+
+test "v1 rejects malformed JSON and the wrong payload shape" {
+    provide { Api.Live, Api.Http.App, HttpPolicy(http.CorsConfig {}) } {
+        for body in ["{", r#"{"message":42}"#] {
+            let req = http.TestReq.post("/api/v1/validate").body_json(body)
+            let res = http.call_req(req, http_limits())
+            assert res.status == 422
+            assert res.content_type() == .Some("application/problem+json")
+        }
+    }
+}
+
+test "router misses use JSON problems and preserve Allow" {
+    provide { Api.Live, Api.Http.App, HttpPolicy(http.CorsConfig {}) } {
+        let missing = http.call_req(http.TestReq.get("/api/v1/missing"), http_limits())
+        assert missing.status == 404
+        assert missing.content_type() == .Some("application/problem+json")
+        let wrong = http.call_req(http.TestReq.get("/api/v1/validate"), http_limits())
+        assert wrong.status == 405
+        assert wrong.content_type() == .Some("application/problem+json")
+        assert wrong.header("Allow") == .Some("POST")
+    }
+}
+
+test "the request body limit rejects oversized input before decoding" {
+    provide { Api.Live, Api.Http.App, HttpPolicy(http.CorsConfig {}) } {
+        let bytes = Vec.filled<u8>(65537, 'x')
+        let req = http.TestReq.post("/api/v1/validate").body_bytes(bytes)
+        assert http.call_req(req, http_limits()).status == 413
+    }
+}
+
+test "CORS is opt-in with an exact origin and applies to JSON errors" {
+    let preflight = http.TestReq.options("/api/v1/validate")
+        .header("Origin", "http://localhost:3000")
+        .header("Access-Control-Request-Method", "POST")
+        .header("Access-Control-Request-Headers", "Content-Type")
+    provide { Api.Live, Api.Http.App, HttpPolicy(http.CorsConfig {}) } {
+        let res = http.call_req(preflight, http_limits())
+        assert res.status == 405
+        assert !res.has_header("Access-Control-Allow-Origin")
+    }
+    provide { Api.Live, Api.Http.App, HttpPolicy(http.CorsConfig {
+        allow_origins: ["http://localhost:3000"], allow_methods: "POST", allow_headers: "Content-Type",
+    }) } {
+        let allowed = http.call_req(preflight, http_limits())
+        assert allowed.status == 204
+        assert allowed.header("Access-Control-Allow-Origin") == .Some("http://localhost:3000")
+        assert allowed.header("Access-Control-Allow-Methods") == .Some("POST")
+        assert allowed.header("Access-Control-Allow-Headers") == .Some("Content-Type")
+        assert !allowed.has_header("Access-Control-Allow-Credentials")
+        let denied = http.TestReq.options("/api/v1/validate")
+            .header("Origin", "http://localhost:3001")
+            .header("Access-Control-Request-Method", "POST")
+        assert !http.call_req(denied, http_limits()).has_header("Access-Control-Allow-Origin")
+        let bad = http.TestReq.post("/api/v1/validate").header("Origin", "http://localhost:3000").body_json("{")
+        let error = http.call_req(bad, http_limits())
+        assert error.status == 422
+        assert error.header("Access-Control-Allow-Origin") == .Some("http://localhost:3000")
+    }
+}

@@ -1,0 +1,38 @@
+namespace backend.server
+
+pub fn http_limits() -> http.Config {
+    http.Config {
+        max_body: 65536,
+        idle_ms: 15000,
+        read_progress_ms: 5000,
+        write_ms: 10000,
+    }
+}
+
+pub layer HttpPolicy(move cors: http.CorsConfig): http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let versioned = req.path().len >= 8 && std.bytes.eq(req.path()[..8], "/api/v1/")
+        let miss = http.unmatched_response(req)
+        if versioned && !cors.allow_origins.is_empty() && req.header("Access-Control-Request-Method").is_some() {
+            if miss is .Some(unmatched) && unmatched.status == 405 {
+                if req.cors_preflight(cors) is .Some(answer) { return answer }
+            }
+        }
+        let answer = if miss is .Some(unmatched) {
+            let problem = http.Response.status_problem(unmatched.status)
+            if unmatched.header("Allow") is .Some(allow) {
+                problem.with_header("Allow", allow)
+            } else {
+                problem
+            }
+        } else {
+            http.App.handle(mut req)
+        }
+        if versioned { req.apply_cors(mut answer, cors) }
+        answer
+    }
+}

@@ -1,0 +1,41 @@
+namespace backend.integration
+
+priv fn commit_row() needs { sql.Db } fails { sql.Error } {
+    sql.tx() { mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            let _ = sql.exec("INSERT INTO thread_integration_probe VALUES ($1)", [sql.int(1)])?
+        }
+    }?
+}
+
+priv fn roll_back_row() needs { sql.Db } fails { sql.Error } {
+    sql.tx() { mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            let _ = sql.exec("INSERT INTO thread_integration_probe VALUES ($1)", [sql.int(2)])?
+            let _ = sql.exec("INSERT INTO thread_integration_probe VALUES ($1)", [sql.int(1)])?
+        }
+    }?
+}
+
+@tag("postgres")
+test "PostgreSQL binds parameters and rolls back after a constraint failure" {
+    provide {
+        std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+    } {
+        let config = backend.config.database()?
+        config.max_size = 1
+        provide { sql.pg.Open(config) } {
+            let payload = "'; SELECT 42; --"
+            assert sql.scalar<str>("SELECT $1::text", [sql.text(payload)])? == payload
+            let pid = sql.scalar<i64>("SELECT pg_backend_pid()::bigint", [])?
+            let _ = sql.exec("CREATE TEMP TABLE thread_integration_probe (value bigint PRIMARY KEY)", [])?
+            commit_row()?
+            assert sql.scalar<i64>("SELECT count(*) FROM thread_integration_probe WHERE value = 1", [])? == 1
+            let failed = try roll_back_row()
+            assert failed is .Err(.UniqueViolation)
+            assert sql.scalar<i64>("SELECT count(*) FROM thread_integration_probe WHERE value = 2", [])? == 0
+            assert sql.scalar<i64>("SELECT pg_backend_pid()::bigint", [])? == pid
+        }
+    }
+}

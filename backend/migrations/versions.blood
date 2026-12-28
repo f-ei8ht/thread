@@ -1,0 +1,5 @@
+namespace backend.migrations
+
+pub fn versions() -> Vec<sql.Migration> {
+    [sql.Migration { version: 1, name: "thread_schema", up: "CREATE SCHEMA thread;" }]
+}
