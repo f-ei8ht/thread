@@ -1,0 +1,9 @@
+[package]
+name = "thread-desktop"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99.1"
+publish = false
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "076336d798f29f4258988f2a9bd72dbf4d6f8373" }

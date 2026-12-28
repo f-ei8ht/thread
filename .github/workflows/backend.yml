@@ -19,7 +19,7 @@ jobs:
       POSTGRES_DB: thread_ci
       COMPOSE_PROJECT_NAME: thread-backend-ci
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
       - name: Install Blood 0.0.25
         run: |
           curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.sh -o "$RUNNER_TEMP/blood-install.sh"

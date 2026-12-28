@@ -1,6 +1,8 @@
 # Thread
 
-The backend is a standalone Blood package in `backend/`. Read [backend/AGENTS.md](backend/AGENTS.md) before working on it; it links to the pinned Blood skill, language docs, and HTTP guide.
+- `backend/` is the standalone Blood service. Read [backend/AGENTS.md](backend/AGENTS.md) before working on it.
+- `desktop/` is the standalone Rust/Rune client. Read [desktop/AGENTS.md](desktop/AGENTS.md) before working on it. It can run and be tested without the backend.
+- Keep project skills in [`.agents/skills/`](.agents/skills/), with no agent-specific copies.
 
 ## Rules for agents
 

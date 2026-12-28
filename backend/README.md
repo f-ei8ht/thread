@@ -86,11 +86,4 @@ Run the binary with `./build/thread-backend`. The release profile changes how th
 
 ## Agent skill
 
-OpenCode can load the official release skill from `.opencode/skills/blood/` at the project root. The root `opencode.json` registers `blood lsp` for `.blood` files; start OpenCode with `blood` on your `PATH`. To register the same skill with Pi on another machine using the default paths, run:
-
-```sh
-mkdir -p "$HOME/.pi/agent/skills"
-ln -s "$HOME/.blood/toolchains/v0.0.25/share/skill" "$HOME/.pi/agent/skills/blood"
-```
-
-Then restart Pi or run `/reload`; use `/skill:blood` to load it explicitly. If a Blood skill is already installed, check its target before replacing it. See [AGENTS.md](AGENTS.md) for version-matched references.
+The official Blood 0.0.25 skill is included at [`.agents/skills/blood/`](../.agents/skills/blood/SKILL.md). Agents that discover project skills can load it from the checkout; no separate installation is needed. If your agent does not discover it, open `SKILL.md` directly. See [AGENTS.md](AGENTS.md) for version-matched references.

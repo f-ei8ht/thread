@@ -1,0 +1,48 @@
+name: Desktop
+
+on:
+  push:
+    paths: ['desktop/**', '.agents/skills/rune/**', '.github/workflows/desktop.yml']
+  pull_request:
+    paths: ['desktop/**', '.agents/skills/rune/**', '.github/workflows/desktop.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - name: Install Linux runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwayland-client0 libxkbcommon0 libxkbcommon-x11-0 libvulkan1 mesa-vulkan-drivers
+      - name: Check formatting, lint, and tests
+        run: |
+          rustc --version
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+      - name: Render and check the desktop headlessly
+        run: |
+          cargo run --locked -- --snap target/thread-light.png --tree target/thread-light.json --settle
+          cargo run --locked -- --scene dark --snap target/thread-dark.png --tree target/thread-dark.json --settle
+          cargo run --locked -- --script tests/headless/appearance.json --at 1 --tree target/thread-replay.json --settle
+          python3 tests/headless/verify.py target
+      - name: Upload headless artifacts
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: thread-desktop-headless
+          path: |
+            desktop/target/thread-*.png
+            desktop/target/thread-*.json
+          if-no-files-found: ignore
+      - name: Build release
+        run: cargo build --locked --release
