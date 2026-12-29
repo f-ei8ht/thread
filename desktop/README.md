@@ -1,6 +1,6 @@
 # Thread desktop
 
-The native Thread client is a standalone Rust package built with [Anomaly's Rune UI framework][rune]. The starter window has a light/dark appearance preview. It does not connect to the backend yet and requires no credentials, environment variables, or database.
+The native Thread client is a standalone Rust package built with [Anomaly's Rune UI framework][rune]. With `THREAD_BACKEND_URL` configured, Thread opens its native sign-in and registration flow, restores saved sessions, and provides Home, Settings and Sessions. Without an origin it opens the standalone appearance preview.
 
 ## Run locally
 
@@ -10,13 +10,36 @@ Install [Rustup](https://rustup.rs/) and the native linker for your platform. Op
 cargo run --locked
 ```
 
-Rustup selects Rust 1.99.1 from `rust-toolchain.toml`. The first run downloads and builds the pinned dependencies. The separate `rune` CLI is not needed.
+Rustup selects Rust 1.99.1 from `rust-toolchain.toml`. The first run downloads and builds the pinned dependencies. The separate `rune` CLI is not needed. All Rune dependencies stay on `076336d798f29f4258988f2a9bd72dbf4d6f8373`. The HTTP client uses `ureq` with rustls, Serde and `serde_json`. Install a C compiler and CMake for the bundled native TLS dependency.
 
-- Linux: install the system C toolchain and the Wayland and XKB runtime libraries. On Debian/Ubuntu: `sudo apt install build-essential libwayland-client0 libxkbcommon0 libxkbcommon-x11-0`. For software Vulkan, add `libvulkan1 mesa-vulkan-drivers`. See [Rune's Linux notes][linux].
+- Linux: install the system C toolchain and the Wayland and XKB runtime libraries. On Debian/Ubuntu: `sudo apt install build-essential cmake pkg-config libdbus-1-dev libwayland-client0 libxkbcommon0 libxkbcommon-x11-0`. For software Vulkan, add `libvulkan1 mesa-vulkan-drivers`. See [Rune's Linux notes][linux].
 - macOS: install Xcode Command Line Tools (`xcode-select --install`).
 - Windows: use the MSVC Rust host and install Visual Studio Build Tools with the Desktop development with C++ workload.
 
 For editor completion, install or enable rust-analyzer and open `desktop/` as the Rust workspace. If the editor is open at the repo root and does not detect the client, link `desktop/Cargo.toml` in its rust-analyzer settings.
+
+## Optional local backend check
+
+From the repository root, follow the [Blood prerequisites](../backend/README.md#quick-start), including Blood 0.0.25 and libsodium. Docker Compose runs PostgreSQL only. Copy `.env.example` to `.env` if needed, set a disposable database password, and keep `.env` private. Use a fresh local test database on `127.0.0.1:5432`.
+
+```sh
+docker compose -f compose.dev.yaml up -d --wait
+set -a; . ./.env; set +a
+cd backend
+blood pkg fetch
+blood --frozen run -- migrate
+blood --frozen run
+```
+
+In another terminal, from `desktop/`:
+
+```sh
+THREAD_BACKEND_URL=http://127.0.0.1:8080 cargo run --locked
+```
+
+Create a local account, then sign in. On Linux, persistence requires an unlocked Secret Service keyring in the desktop session. Linux Secret Service was exercised locally; macOS Keychain and Windows Credential Manager are configured but not verified. If saving fails, Thread asks whether to continue in memory. No token is stored in a file. To use the old debug probe, also set `THREAD_READINESS_ONLY=1` and press **Check backend** to request `GET /readyz`. A `200` with `{"status":"ok"}` means ready. A `503` problem means Blood answered but is not ready. A connection failure is distinct from a timeout or unexpected response. Check again manually after restarting a service. No background polling occurs. Stop Blood with Ctrl-C and run `docker compose -f compose.dev.yaml down` from the repository root when done.
+
+The environment variable must be an origin, optionally ending in `/`, without credentials, path, query or fragment. HTTP is accepted only for explicit numeric loopback IPs; use `127.0.0.1`, not a DNS name. Other origins require HTTPS with normal certificate validation. No remote service is configured or verified. Each request has a 3-second connect and 8-second total timeout. The desktop never needs database credentials or the backend `.env`. The readiness control is omitted in release builds, but authentication is available in both profiles. Sessions lists at most 50 active sessions. Local-only sign-out cannot revoke an unreachable server session. Public deployment remains deferred; see the backend security notes.
 
 ## Check changes
 
@@ -24,12 +47,23 @@ From `desktop/`:
 
 ```sh
 cargo fmt --all -- --check
+cargo check --locked --all-targets
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
+cargo build --locked
 cargo build --locked --release
 ```
 
 The release command builds a local executable, not an installer. The GitHub desktop workflow runs independently of the backend and checks builds and headless behavior on Linux.
+
+Default tests use local HTTP fixtures, including a delayed response while Rune handles input. Run the opt-in live check separately:
+
+```sh
+THREAD_BACKEND_URL=http://127.0.0.1:8080 THREAD_EXPECT_READINESS=ready \
+  cargo test --locked --test readiness -- --ignored
+```
+
+Use `offline` with Blood stopped, `unavailable` with Blood running but the disposable database stopped, and `ready` again after each restart. `timeout` is for a controlled nonresponding fixture. Start Blood with a healthy database first; it checks PostgreSQL on startup.
 
 ## Verify without a display
 
@@ -40,14 +74,19 @@ cargo run --locked -- --script tests/headless/appearance.json --at 1 --tree targ
 python3 tests/headless/verify.py target
 ```
 
-The final command uses Python 3 to check the generated artifacts. Inspect both screenshots and the JSON `elements` and `accessibility` entries. The replay clicks the appearance switch, so its final accessible state should match the dark scene. Headless flags work in debug builds; the release binary does not include the CLI tooling by default. For native input or window changes, also run `cargo run --locked` in a graphical session.
+Leave `THREAD_BACKEND_URL` unset for these standalone checks. The final command uses Python 3 to check the generated artifacts. Inspect both screenshots and the JSON `elements` and `accessibility` entries. The replay clicks the appearance switch, so its final accessible state should match the dark scene. Headless flags work in debug builds; the release binary does not include the CLI tooling by default. For native input or window changes, also run `cargo run --locked` in a graphical session.
+
+## Icons
+
+For a third-party icon pack such as Lucide, bundle only the SVGs you use in `desktop/assets/icons/` and include the pack's license. No font installation or web icon loader is needed. For simple monochrome glyphs, use the pack's SVG child markup in a `rune::Icon { name, view, body }` (match `view` to the square viewBox) and render it with `rune::icon(&ICON, 18.0).color(...)`. Use `currentColor` for tintable fills or strokes. Give icon-only buttons an accessible label. The password toggle uses Regular `eye` and `eye-slash` from [Phosphor Icons](https://github.com/phosphor-icons/core). Their SVG child markup and MIT license are bundled in `assets/icons/phosphor/`. `src/auth.rs` embeds the fragments with `include_str!` and renders them with `rune::icon`. See the pinned [Rune icon implementation](https://github.com/anomalyco/rune/blob/076336d798f29f4258988f2a9bd72dbf4d6f8373/crates/rune-text-types/src/icon/mod.rs).
 
 ## Work on the client
 
-Read [AGENTS.md](AGENTS.md) and [ARCHITECTURE.md](ARCHITECTURE.md). The [Rune skill](../.agents/skills/rune/SKILL.md) is included in the shared project skills directory. For the pinned upstream APIs, start with [Hello][hello], the [examples index][examples], the [core README][core], and the [upstream skill][skill]. When updating Rune, update the pin in `Cargo.toml`, `Cargo.lock`, and the upstream links below together, then repeat the checks.
+Read [AGENTS.md](AGENTS.md) and [ARCHITECTURE.md](ARCHITECTURE.md). The [Rune skill](../.agents/skills/rune/SKILL.md) is included in the shared project skills directory. For the pinned upstream APIs, start with [Hello][hello], [native fetch][fetch], the [examples index][examples], the [core README][core], and the [upstream skill][skill]. When updating Rune, update the pin in `Cargo.toml`, `Cargo.lock`, and the upstream links below together, then repeat the checks.
 
 [rune]: https://github.com/anomalyco/rune
 [hello]: https://github.com/anomalyco/rune/tree/076336d798f29f4258988f2a9bd72dbf4d6f8373/examples/hello
+[fetch]: https://github.com/anomalyco/rune/blob/076336d798f29f4258988f2a9bd72dbf4d6f8373/examples/fetch/src/lib.rs
 [examples]: https://github.com/anomalyco/rune/blob/076336d798f29f4258988f2a9bd72dbf4d6f8373/examples/README.md
 [core]: https://github.com/anomalyco/rune/blob/076336d798f29f4258988f2a9bd72dbf4d6f8373/crates/rune/README.md
 [linux]: https://github.com/anomalyco/rune/blob/076336d798f29f4258988f2a9bd72dbf4d6f8373/crates/rune/README.md#linux-system-packages

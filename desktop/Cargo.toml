@@ -6,4 +6,20 @@ rust-version = "1.99.1"
 publish = false
 
 [dependencies]
+zeroize = "1"
+serde_json = "1"
+ureq = { version = "3.6.1", default-features = false, features = ["rustls"] }
 rune = { git = "https://github.com/anomalyco/rune", rev = "076336d798f29f4258988f2a9bd72dbf4d6f8373" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3.6.3", features = ["sync-secret-service", "crypto-rust"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6.3", features = ["apple-native"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3.6.3", features = ["windows-native"] }
+
+[dependencies.serde]
+version = "1"
+features = ["derive"]
