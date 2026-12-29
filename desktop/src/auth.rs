@@ -295,6 +295,11 @@ impl State {
         let Some(done) = self.result.take() else {
             return false;
         };
+        self.apply_result(done);
+        true
+    }
+
+    fn apply_result(&mut self, done: Done) {
         self.logout_failed = false;
         self.screen = match done {
             Done::NoSession => {
@@ -351,7 +356,6 @@ impl State {
                 Screen::SignedIn(account)
             }
         };
-        true
     }
 }
 
@@ -568,8 +572,7 @@ fn shell(s: &State, account: &Account) -> El {
             .child(note("Workspace features are not available yet.")),
         Page::Settings => content
             .child(title("Settings"))
-            .child(note(&user.display_name))
-            .child(note(&user.email))
+            .child(account_profile(user))
             .child(note(if account.saved {
                 "Session saved in your system keyring."
             } else {
@@ -640,4 +643,112 @@ fn shell(s: &State, account: &Account) -> El {
         content = content.child(note(s.notice));
     }
     row().w_full().h_full().child(sidebar).child(content)
+}
+
+fn account_profile(user: &User) -> El {
+    col()
+        .key("profile/account")
+        .gap(8.)
+        .child(title("Account"))
+        .child(note(&format!("Display name: {}", user.display_name)))
+        .child(note(&format!("Email: {}", user.email)))
+        .child(note(if user.email_verified {
+            "Email verified"
+        } else {
+            "Email not verified"
+        }))
+        .child(note(&format!(
+            "Account created: {}",
+            user.created_at
+                .split('T')
+                .next()
+                .unwrap_or(&user.created_at)
+        )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> State {
+        State::new("http://127.0.0.1:8080".parse().unwrap())
+    }
+
+    #[test]
+    fn registration_mismatch_stays_local_and_success_clears_the_form_mode() {
+        let mut s = state();
+        s.screen = Screen::SignedOut;
+        s.register = true;
+        s.name.text = "Fixture".into();
+        s.email.text = "fixture@example.test".into();
+        s.password.text = "synthetic test password".into();
+        s.submit();
+        assert_eq!(s.notice, "Passwords do not match.");
+        assert!(!s.result.is_busy());
+        s.wipe();
+        s.apply_result(Done::Registered);
+        assert!(!s.register && matches!(s.screen, Screen::SignedOut));
+        assert!(s.password.text.is_empty() && s.confirm_password.text.is_empty());
+        assert_eq!(s.email.text, "fixture@example.test");
+    }
+
+    #[test]
+    fn settings_opens_the_account_profile_at_minimum_window_size() {
+        let mut state = state();
+        state.screen = Screen::SignedIn(Account {
+            token: Token::new("A".repeat(43)).unwrap(),
+            saved: true,
+            user: User {
+                id: "fixture".into(),
+                email: "profile@example.test".into(),
+                display_name: "Profile Fixture".into(),
+                email_verified: false,
+                created_at: "2026-12-29T12:00:00Z".into(),
+            },
+        });
+        let mut rt = rune::Runtime::new(
+            state,
+            view,
+            (620., 560.),
+            rune::Env {
+                system_dark: true,
+                scale: 1.,
+            },
+        );
+        rt.frame(0.0);
+        assert!(rt.find("profile/account").is_none());
+        let (x, y) = rt.find("nav/settings").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.016);
+        assert!(rt.find("profile/account").is_some());
+        assert!(rt.state.page == Page::Settings);
+    }
+
+    #[test]
+    fn busy_auth_does_not_submit_again() {
+        let mut s = state();
+        s.screen = Screen::Busy(Pending::SignIn);
+        s.email.text = "fixture@example.test".into();
+        s.password.text = "synthetic test password".into();
+        s.submit();
+        assert!(matches!(s.screen, Screen::Busy(Pending::SignIn)));
+        assert!(!s.result.is_busy());
+    }
+
+    #[test]
+    fn keyring_errors_and_failed_deletion_do_not_restore_authentication() {
+        let mut s = state();
+        s.apply_result(Done::StorageFailed);
+        assert!(matches!(s.screen, Screen::StorageFailed));
+        s.apply_result(Done::RestoreFailed);
+        assert!(matches!(s.screen, Screen::RestoreFailed));
+        s.apply_result(Done::SignedOut(true));
+        assert!(matches!(s.screen, Screen::SignedOut));
+        assert!(s.notice.contains("could not be removed"));
+        assert!(!s.poll());
+        s.apply_result(Done::LocalFailed);
+        assert!(matches!(s.screen, Screen::SignedOut));
+        assert!(s.notice.contains("system keyring"));
+    }
 }

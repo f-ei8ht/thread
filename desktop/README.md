@@ -76,6 +76,22 @@ python3 tests/headless/verify.py target
 
 Leave `THREAD_BACKEND_URL` unset for these standalone checks. The final command uses Python 3 to check the generated artifacts. Inspect both screenshots and the JSON `elements` and `accessibility` entries. The replay clicks the appearance switch, so its final accessible state should match the dark scene. Headless flags work in debug builds; the release binary does not include the CLI tooling by default. For native input or window changes, also run `cargo run --locked` in a graphical session.
 
+## Phase 07 status
+
+| Milestone | Status |
+| --- | --- |
+| 07.2 Credential storage | Linux Secret Service save, load, backend isolation, and deletion tested. Missing service tested in the app. macOS and Windows not verified. |
+| 07.3 Design | Dark native controls, centered inputs, password eyes and pointer cursors implemented. |
+| 07.4–07.5 Registration and login | Implemented and exercised through scripted Rune input against Blood. |
+| 07.6 Restoration | Keyring restore and recovery after a backend outage exercised against Blood. |
+| 07.7 Shell | Home, Settings and Sessions implemented; inspected headless. |
+| 07.8 Session management | Single logout, revoking another session and logout-all exercised against Blood. |
+| 07.9 End-to-end | Closed for local Linux development based on scripted runs against Blood and the Linux keyring round trip. A native manual walkthrough, a real locked keyring, and a real deletion failure remain unverified follow-ups. |
+
+Phase 08 starts with the read-only account profile in Settings. It shows the display name, email, verification status and creation date from `/api/v1/users/me`. Profile editing and email verification are not implemented.
+
+Run `cargo test --locked --test credentials -- --ignored` in an unlocked Linux desktop session for the opt-in keyring round trip. The test uses synthetic credentials under two fixture origins and removes its entry when done.
+
 ## Icons
 
 For a third-party icon pack such as Lucide, bundle only the SVGs you use in `desktop/assets/icons/` and include the pack's license. No font installation or web icon loader is needed. For simple monochrome glyphs, use the pack's SVG child markup in a `rune::Icon { name, view, body }` (match `view` to the square viewBox) and render it with `rune::icon(&ICON, 18.0).color(...)`. Use `currentColor` for tintable fills or strokes. Give icon-only buttons an accessible label. The password toggle uses Regular `eye` and `eye-slash` from [Phosphor Icons](https://github.com/phosphor-icons/core). Their SVG child markup and MIT license are bundled in `assets/icons/phosphor/`. `src/auth.rs` embeds the fragments with `include_str!` and renders them with `rune::icon`. See the pinned [Rune icon implementation](https://github.com/anomalyco/rune/blob/076336d798f29f4258988f2a9bd72dbf4d6f8373/crates/rune-text-types/src/icon/mod.rs).
