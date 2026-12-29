@@ -4,7 +4,7 @@ A local development HTTP service in [Blood](https://blood-lang.org/). `GET /heal
 
 ## Quick start
 
-Install Blood from the [official releases](https://github.com/anomalyco/blood/releases/tag/v0.0.25) and make sure `blood` is on your `PATH`. If you already have a newer Blood installer, run `blood toolchain install 0.0.25`. Native builds require Clang 16+ on Linux; on Apple Silicon, install the Xcode Command Line Tools.
+Install Blood from the [official releases](https://github.com/anomalyco/blood/releases/tag/v0.0.25) and make sure `blood` is on your `PATH`. If you already have a newer Blood installer, run `blood toolchain install 0.0.25`. Native builds require Clang 16+ on Linux or the Xcode Command Line Tools on Apple Silicon. Install libsodium before building or running tests: `sudo apt-get install libsodium-dev` on Debian/Ubuntu, `sudo pacman -S libsodium` on Arch/Manjaro, or `brew install libsodium` on macOS. Blood links against the system library (`-lsodium`); deployment needs the matching runtime library. If the linker cannot find a Homebrew installation, set `LIBRARY_PATH` to `$(brew --prefix libsodium)/lib`. CI installs `libsodium-dev`.
 
 From the project root, copy `.env.example` to `.env` and fill in a local `POSTGRES_PASSWORD`. Keep `.env` out of version control. Set `POSTGRES_USER`, `POSTGRES_DB`, and `POSTGRES_PASSWORD`. Compose publishes PostgreSQL on `127.0.0.1:5432`, so stop any other local instance using that port before starting Compose.
 
@@ -24,7 +24,7 @@ Compose runs only PostgreSQL, using the pinned `postgres:19.0-trixie` image and 
 
 Run `docker compose -f compose.dev.yaml down` from the project root to stop and remove the container while retaining the volume. Adding `-v` deletes the data. Credentials in `.env` apply when PostgreSQL initializes a fresh volume, not when it opens an existing one. Do not attach an older PostgreSQL major version's volume to this setup.
 
-`blood run -- migrate` applies the `thread` schema, users and sessions tables. Authentication endpoints are not implemented. If no migrations are pending, the command reports `Applied 0 migration(s)`.
+`blood run -- migrate` applies the `thread` schema, users and sessions tables. Apply migrations before using registration. If no migrations are pending, the command reports `Applied 0 migration(s)`.
 
 In another terminal:
 
@@ -37,7 +37,7 @@ The server binds only to `127.0.0.1`; the default port is `8080`. Override it wi
 
 ## HTTP contract
 
-Health routes are intentionally unversioned. Future product routes use `/api/v1/`. The only v1 route for now is a stateless diagnostic: it decodes a JSON object with a `message` string and returns `{"status":"ok"}` without echoing or persisting the input.
+Health routes are unversioned. `POST /api/v1/validate` is a stateless diagnostic that decodes a JSON object with a `message` string and returns `{"status":"ok"}` without echoing or persisting the input.
 
 ```sh
 curl -i http://127.0.0.1:8080/api/v1/validate \
@@ -50,6 +50,20 @@ Router misses (`404`), wrong methods (`405`, with `Allow`), and invalid JSON or 
 CORS is off unless `CORS_ORIGIN` is set. For browser development, run `CORS_ORIGIN=http://localhost:3000 blood run`. Use one exact serialized origin (scheme and host, non-default port if needed, no trailing slash). The v1 CORS policy permits `POST` with `Content-Type`, no credentials. CORS limits cross-origin browser reads; it is not authentication.
 
 The HTTP server caps decoded request bodies at 64 KiB and uses native deadlines: 15 seconds to receive the request, 5 seconds between reads after the first byte, and 10 seconds to write a response. These are connection I/O limits, not handler execution deadlines.
+
+## Register a local test account
+
+Use fake credentials on the loopback server after applying migrations:
+
+```sh
+curl -i http://127.0.0.1:8080/api/v1/auth/register \
+  -H 'Content-Type: application/json' \
+  --data '{"email":"fixture@example.test","password":"local test fixture password","display_name":"Fixture"}'
+```
+
+`201 Created` returns `id`, normalized `email`, trimmed `display_name`, `email_verified: false`, and UTC `created_at`. It does not return a password hash or issue a session. The password must contain 15 to 128 Unicode code points (up to 512 UTF-8 bytes), with no trimming, normalization, or truncation. Display names must be 1 to 80 characters after trimming, without control characters. Email addresses use an ASCII dot-atom local part and a DNS-style domain, with a 254-byte total limit. Both parts are lowercased for identity and uniqueness.
+
+Errors use `application/problem+json`: `422` for invalid input, `409` for duplicate email, `429` with `Retry-After` for admission limits, `503` for unavailable dependencies, and `500` for unexpected failures. Login and sessions are not exposed over HTTP.
 
 ## Logs and request IDs
 
