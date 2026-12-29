@@ -1,0 +1,207 @@
+namespace backend.auth
+
+priv fn call_session_route(req: http.TestReq) -> http.TestRes needs { http.App } {
+    http.call_req(req, backend.server.http_limits())
+}
+
+test "session management routes require authentication and never opt in to CORS" {
+    provide {
+        backend.security.Sodium, std.sys.Clock.Fixed, RejectDb(.Connection),
+        backend.server.Api.Live, backend.server.Api.Http.App, AuthRoutes(backend.config.LoginConfig {}, ""),
+        backend.server.HttpPolicy(http.CorsConfig { allow_origins: [LOGIN_ORIGIN_FIXTURE], allow_methods: "POST, GET, DELETE", allow_headers: "Authorization, X-Thread-CSRF" }),
+    } {
+        backend.security.initialize()?
+        let token = std.enc.base64_str([0u8; 32], .UrlNoPad)
+        let target = "$SESSIONS_PATH/${std.Uuid.nil().text()}"
+        for req in [http.TestReq.post(LOGOUT_PATH), http.TestReq.post(LOGOUT_ALL_PATH), http.TestReq.get(SESSIONS_PATH), http.TestReq.delete(target)] {
+            let denied = call_session_route(req)
+            assert denied.status == 401 && denied.header("Cache-Control") == .Some("no-store")
+            let unavailable = call_session_route(req.clone().bearer(token).header("Origin", LOGIN_ORIGIN_FIXTURE))
+            assert unavailable.status == 503 && unavailable.content_type() == .Some("application/problem+json")
+            assert unavailable.header("Cache-Control") == .Some("no-store") && !unavailable.has_header("Access-Control-Allow-Origin")
+            assert !unavailable.body_text()?.contains(token)
+        }
+        let preflight = call_session_route(http.TestReq.options(target).header("Origin", LOGIN_ORIGIN_FIXTURE).header("Access-Control-Request-Method", "DELETE"))
+        assert preflight.status == 405 && preflight.header("Cache-Control") == .Some("no-store")
+        assert !preflight.has_header("Access-Control-Allow-Origin")
+    }
+}
+
+test "session cookie deletion uses the same name and security flags as issuance" {
+    for secure in [true, false] {
+        let response = revoked_response(true, secure)
+        assert response.status == 204
+        let flags = if secure { "; Secure" } else { "" }
+        assert response.header("Set-Cookie") == .Some("thread_session=; Path=/; Max-Age=0; SameSite=Lax$flags; HttpOnly; Expires=Thu, 01 Jan 1970 00:00:00 GMT")
+    }
+    assert revoked_response(false, true).header("Set-Cookie").is_none()
+}
+
+priv layer SessionWriteUnavailable: sql.Db needs { sql.Db } {
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, query: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if kind == .Exec { fail .Connection }
+        sql.Db.run(tx, kind, query, params, stmt_id)?
+    }
+    fn exec_script(query: str) fails { sql.Error } { sql.Db.exec_script(query)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { sql.Db.begin(mode)? }
+    fn commit(tx_id: u64) fails { sql.Error } { sql.Db.commit(tx_id)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { sql.Db.rollback(tx_id)? }
+}
+
+priv struct SessionFixture {
+    priv row: Session,
+    priv token: str,
+    priv csrf: str,
+}
+
+priv fn session_fixture(user_id: str, agent: Option<str>) -> SessionFixture needs { sql.Db, backend.security.Sodium } fails { sql.Error, backend.security.CryptoError } {
+    let raw = backend.security.generate_token()
+    SessionFixture {
+        row: create_session(user_id, backend.security.hash_token(raw)?, agent)?,
+        token: std.enc.base64_str(raw, .UrlNoPad),
+        csrf: std.enc.base64_str(backend.security.session_csrf_tag(raw)?, .UrlNoPad),
+    }
+}
+
+priv fn present_cookie(move req: http.TestReq, session: SessionFixture) -> http.TestReq {
+    req.header("Cookie", "$SESSION_COOKIE=${session.token}")
+}
+
+priv fn cookie_action(move req: http.TestReq, session: SessionFixture) -> http.TestReq {
+    present_cookie(move req, session).header("Origin", LOGIN_ORIGIN_FIXTURE).header(CSRF_HEADER, session.csrf)
+}
+
+priv fn profile_status(token: str) -> u16 needs { http.App } {
+    call_session_route(http.TestReq.get("/api/v1/users/me").bearer(token)).status
+}
+
+@tag("postgres")
+test "bearer clients can list, revoke, log out and log out all without affecting other users" {
+    provide {
+        backend.security.Sodium, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+    } {
+        backend.security.initialize()?
+        provide {
+            sql.pg.Open(backend.config.database()?), backend.server.Api.Live, backend.server.Api.Http.App,
+            AuthRoutes(backend.config.LoginConfig {}, ""), backend.users.UserRoutes,
+        } {
+            let user = create_user_fixture("Owner")?
+            let other = create_user_fixture("Other")?
+            let first = session_fixture(user, .Some("Thread Desktop/Linux"))?
+            let second = session_fixture(user, .None)?
+            let expired = session_fixture(user, .None)?
+            let revoked = session_fixture(user, .None)?
+            let foreign = session_fixture(other, .None)?
+            let _ = sql.exec("""
+                UPDATE thread.sessions SET created_at = statement_timestamp() - interval '2 hours',
+                    last_seen_at = statement_timestamp() - interval '2 hours', expires_at = statement_timestamp() - interval '1 hour'
+                WHERE id = $1
+                """, [sql.text(expired.row.id)])?
+            assert revoke_session(user, revoked.row.id)?
+
+            let list = call_session_route(http.TestReq.get("$SESSIONS_PATH?user_id=$other").bearer(first.token))
+            assert list.status == 200 && list.header("Cache-Control") == .Some("no-store")
+            let items = list.json<SessionList>()?.sessions
+            assert items.len() == 2
+            assert items[0].id == first.row.id && items[0].current && items[0].user_agent == .Some("Thread Desktop/Linux")
+            assert items[0].created_at.ends_with("Z") && items[0].expires_at == first.row.expires_at
+            assert items[1].id == second.row.id && !items[1].current && items[1].user_agent.is_none()
+            let body = list.body_text()?
+            assert !body.contains(first.token) && !body.contains(first.csrf) && !body.contains("token")
+            assert !body.contains("user_id") && !body.contains("last_seen_at") && !body.contains("revoked_at")
+
+            let malformed = call_session_route(http.TestReq.delete("$SESSIONS_PATH/not-a-uuid").bearer(first.token))
+            assert malformed.status == 400
+            let absent = call_session_route(http.TestReq.delete("$SESSIONS_PATH/${std.Uuid.nil().text()}").bearer(first.token))
+            for target in [foreign.row.id.clone(), expired.row.id.clone(), revoked.row.id.clone()] {
+                let denied = call_session_route(http.TestReq.delete("$SESSIONS_PATH/$target").bearer(first.token))
+                assert denied.status == 404 && denied.body_text()? == absent.body_text()?
+            }
+            let delete = call_session_route(http.TestReq.delete("$SESSIONS_PATH/${std.text.ascii_upper_str(second.row.id)}").bearer(first.token))
+            assert delete.status == 204 && delete.body_text()? == "" && !delete.has_header("Set-Cookie")
+            assert call_session_route(http.TestReq.delete("$SESSIONS_PATH/${second.row.id}").bearer(first.token)).status == 404
+            assert profile_status(second.token) == 401 && profile_status(first.token) == 200 && profile_status(foreign.token) == 200
+
+            let survivor = session_fixture(user, .None)?
+            let spoof = r#"{"session_id":"TARGET"}"#.replace("TARGET", survivor.row.id)
+            let logout = call_session_route(http.TestReq.post(LOGOUT_PATH).bearer(first.token).body_json(spoof))
+            assert logout.status == 204 && !logout.has_header("Set-Cookie")
+            assert profile_status(first.token) == 401 && profile_status(survivor.token) == 200
+            let newest = session_fixture(user, .None)?
+            assert call_session_route(http.TestReq.post(LOGOUT_ALL_PATH).bearer(newest.token)).status == 204
+            assert profile_status(newest.token) == 401 && profile_status(survivor.token) == 401 && profile_status(foreign.token) == 200
+            assert sql.scalar<i64>("SELECT count(*) FROM thread.sessions WHERE user_id = $1 AND revoked_at IS NULL", [sql.text(user)])? == 0
+        }
+    }
+}
+
+@tag("postgres")
+test "cookie session mutations enforce exact Origin and session-bound CSRF before changing state" {
+    provide {
+        backend.security.Sodium, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+    } {
+        backend.security.initialize()?
+        provide {
+            sql.pg.Open(backend.config.database()?), backend.server.Api.Live, backend.server.Api.Http.App,
+            AuthRoutes(backend.config.LoginConfig { browser_origin: .Some(LOGIN_ORIGIN_FIXTURE) }, ""), backend.users.UserRoutes,
+        } {
+            let user = create_user_fixture("Owner")?
+            let first = session_fixture(user, .None)?
+            let second = session_fixture(user, .None)?
+            let other_target = "$SESSIONS_PATH/${second.row.id}"
+            for req in [
+                present_cookie(http.TestReq.post(LOGOUT_PATH), first).header(CSRF_HEADER, first.csrf),
+                present_cookie(http.TestReq.post(LOGOUT_ALL_PATH), first).header("Origin", LOGIN_ORIGIN_FIXTURE),
+                cookie_action(http.TestReq.delete(other_target), first).header("origin", "https://other.example.test"),
+                cookie_action(http.TestReq.post(LOGOUT_PATH), first).header(CSRF_HEADER, first.csrf),
+                present_cookie(http.TestReq.post(LOGOUT_ALL_PATH), first).header("Origin", "null").header(CSRF_HEADER, first.csrf),
+                present_cookie(http.TestReq.delete(other_target), first).header("Origin", LOGIN_ORIGIN_FIXTURE).header(CSRF_HEADER, second.csrf),
+                present_cookie(http.TestReq.delete(other_target), first).header("Origin", LOGIN_ORIGIN_FIXTURE).header(CSRF_HEADER, first.token),
+            ] {
+                let denied = call_session_route(req)
+                assert denied.status == 403 && !denied.has_header("Set-Cookie")
+                assert denied.header("Cache-Control") == .Some("no-store") && !denied.body_text()?.contains(first.csrf)
+            }
+            assert profile_status(first.token) == 200 && profile_status(second.token) == 200
+            let list = call_session_route(present_cookie(http.TestReq.get(SESSIONS_PATH), first))
+            assert list.status == 200
+            let removed_other = call_session_route(cookie_action(http.TestReq.delete(other_target), first))
+            assert removed_other.status == 204 && !removed_other.has_header("Set-Cookie")
+            let own_target = "$SESSIONS_PATH/${first.row.id}"
+            let removed_own = call_session_route(cookie_action(http.TestReq.delete(own_target), first))
+            assert removed_own.status == 204 && removed_own.has_header("Set-Cookie") && profile_status(first.token) == 401
+            let third = session_fixture(user, .None)?
+            let logout = call_session_route(cookie_action(http.TestReq.post(LOGOUT_PATH), third))
+            assert logout.status == 204 && logout.has_header("Set-Cookie") && profile_status(third.token) == 401
+            let fourth = session_fixture(user, .None)?
+            let fifth = session_fixture(user, .None)?
+            let all = call_session_route(cookie_action(http.TestReq.post(LOGOUT_ALL_PATH), fifth))
+            assert all.status == 204 && all.has_header("Set-Cookie")
+            assert profile_status(fourth.token) == 401 && profile_status(fifth.token) == 401
+        }
+    }
+}
+
+@tag("postgres")
+test "failed revocation after authentication returns a problem and does not clear the cookie" {
+    provide {
+        backend.security.Sodium, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+    } {
+        backend.security.initialize()?
+        provide { sql.pg.Open(backend.config.database()?), backend.server.Api.Live, backend.server.Api.Http.App } {
+            let user = create_user_fixture("Owner")?
+            let session = session_fixture(user, .None)?
+            provide { SessionWriteUnavailable, AuthRoutes(backend.config.LoginConfig { browser_origin: .Some(LOGIN_ORIGIN_FIXTURE) }, "") } {
+                let failed = call_session_route(cookie_action(http.TestReq.post(LOGOUT_PATH), session))
+                assert failed.status == 503 && failed.content_type() == .Some("application/problem+json")
+                assert !failed.has_header("Set-Cookie") && failed.header("Cache-Control") == .Some("no-store")
+                assert !failed.body_text()?.contains(session.csrf)
+            }
+            assert find_active_session(login_digest(session.token)?)?.is_some()
+        }
+    }
+}

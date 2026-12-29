@@ -1,0 +1,32 @@
+namespace backend.config
+
+test "browser login requires an explicit origin and only permits insecure cookies on local HTTP" {
+    provide { std.sys.Env.Empty } {
+        let settings = login()?
+        assert settings.secure_cookie && settings.browser_origin.is_none()
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("AUTH_BROWSER_ORIGIN", "https://thread.example.test")
+        assert login()?.secure_cookie
+        std.sys.Env.Test.set("AUTH_BROWSER_ORIGIN", "http://localhost:3000")
+        assert (try login()).is_err()
+        std.sys.Env.Test.set("AUTH_LOCAL_HTTP", "true")
+        assert !login()?.secure_cookie
+        for value in ["http://dev.example.test", "http://localhost:3000/", "https://localhost", "null", ""] {
+            std.sys.Env.Test.set("AUTH_BROWSER_ORIGIN", value)
+            assert (try login()).is_err()
+        }
+        std.sys.Env.Test.set("AUTH_BROWSER_ORIGIN", "http://127.0.0.1:3000")
+        std.sys.Env.Test.set("AUTH_LOCAL_HTTP", "yes")
+        assert (try login()).is_err()
+    }
+}
+
+test "legacy forwarded-IP opt-in fails closed on the local server" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("AUTH_TRUST_PROXY", "true")
+        assert (try login()).is_err()
+        std.sys.Env.Test.set("AUTH_TRUST_PROXY", "false")
+        assert login()?.secure_cookie
+    }
+}

@@ -9,7 +9,8 @@ Package {
         symbols: [
             "sodium_init", "crypto_pwhash_strbytes", "crypto_pwhash_alg_argon2id13",
             "crypto_pwhash_str_alg", "crypto_pwhash_str_verify", "crypto_pwhash_str_needs_rehash",
-            "randombytes_buf", "crypto_hash_sha256", "sodium_memzero"
+            "randombytes_buf", "crypto_hash_sha256", "sodium_memzero",
+            "crypto_auth_hmacsha256", "crypto_auth_hmacsha256_verify"
         ]
         common: Link { libs: ["sodium"] }
     }

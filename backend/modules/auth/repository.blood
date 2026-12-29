@@ -8,22 +8,54 @@ priv fn create_session(user_id: str, token_hash: [u8; 32], user_agent: Option<st
     sql.query_one<Session>("""
         INSERT INTO thread.sessions (user_id, token_hash, expires_at, user_agent)
         VALUES ($1, $2, statement_timestamp() + interval '720 hours', $3)
-        RETURNING id, user_id, created_at, expires_at, last_seen_at, user_agent
+        RETURNING id, user_id, created_at,
+            to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS expires_at,
+            last_seen_at, user_agent
         """, [sql.text(user_id), sql.bytes(token_hash), agent])?
 }
 
 priv fn find_active_session(token_hash: [u8; 32]) -> Option<Session> needs { sql.Db } fails { sql.Error } {
     sql.query_opt<Session>("""
-        SELECT id, user_id, created_at, expires_at, last_seen_at, user_agent
-        FROM thread.sessions
-        WHERE token_hash = $1 AND revoked_at IS NULL AND expires_at > statement_timestamp()
+        SELECT s.id, s.user_id, s.created_at,
+            to_char(s.expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS expires_at,
+            s.last_seen_at, s.user_agent
+        FROM thread.sessions AS s
+        WHERE s.token_hash = $1 AND s.revoked_at IS NULL AND s.expires_at > statement_timestamp()
+            AND EXISTS (SELECT 1 FROM thread.users AS u WHERE u.id = s.user_id)
         """, [sql.bytes(token_hash)])?
 }
 
 priv fn revoke_session(user_id: str, id: str) -> bool needs { sql.Db } fails { sql.Error } {
     let affected = sql.exec("""
         UPDATE thread.sessions SET revoked_at = greatest(created_at, statement_timestamp())
-        WHERE user_id = $1 AND id = $2 AND revoked_at IS NULL
+        WHERE user_id = $1 AND id = $2 AND revoked_at IS NULL AND expires_at > statement_timestamp()
         """, [sql.text(user_id), sql.text(id)])?
     affected == 1
+}
+
+priv fn revoke_all_sessions(user_id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("""
+        UPDATE thread.sessions SET revoked_at = greatest(created_at, statement_timestamp())
+        WHERE user_id = $1 AND revoked_at IS NULL
+        """, [sql.text(user_id)])?
+}
+
+@derive(sql.Row)
+priv struct ActiveSession {
+    priv id: str,
+    priv user_agent: Option<str>,
+    priv created_at: str,
+    priv expires_at: str,
+}
+
+priv fn list_active_sessions(user_id: str, session_id: str) -> Vec<ActiveSession> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<ActiveSession>("""
+        SELECT id, user_agent,
+            to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_at,
+            to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS expires_at
+        FROM thread.sessions AS s
+        WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > statement_timestamp()
+        ORDER BY (id = $2) DESC, s.created_at DESC, id DESC
+        LIMIT 50
+        """, [sql.text(user_id), sql.text(session_id)])?
 }

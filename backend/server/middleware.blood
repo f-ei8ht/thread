@@ -15,9 +15,13 @@ pub layer HttpPolicy(move cors: http.CorsConfig): http.App needs { http.App } {
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        let versioned = req.path().len >= 8 && std.bytes.eq(req.path()[..8], "/api/v1/")
+        let pattern = req.route_pattern() ?? ""
+        let sensitive = backend.auth.is_login_path(req.path()) || backend.auth.is_login_path(pattern)
+            || backend.users.is_current_user_path(req.path()) || backend.users.is_current_user_path(pattern)
+            || backend.auth.is_session_management_path(req.path()) || backend.auth.is_session_management_path(pattern)
+        let cors_path = !sensitive && req.path().len >= 8 && std.bytes.eq(req.path()[..8], "/api/v1/")
         let miss = http.unmatched_response(req)
-        if versioned && !cors.allow_origins.is_empty() && req.header("Access-Control-Request-Method").is_some() {
+        if cors_path && !cors.allow_origins.is_empty() && req.header("Access-Control-Request-Method").is_some() {
             if miss is .Some(unmatched) && unmatched.status == 405 {
                 if req.cors_preflight(cors) is .Some(answer) { return answer }
             }
@@ -32,7 +36,8 @@ pub layer HttpPolicy(move cors: http.CorsConfig): http.App needs { http.App } {
         } else {
             http.App.handle(mut req)
         }
-        if versioned { req.apply_cors(mut answer, cors) }
+        if sensitive { return answer.with_header("Cache-Control", "no-store") }
+        if cors_path { req.apply_cors(mut answer, cors) }
         answer
     }
 }

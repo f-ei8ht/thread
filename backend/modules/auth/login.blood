@@ -1,0 +1,71 @@
+namespace backend.auth
+
+@derive(Copy)
+priv enum LoginError {
+    InvalidCredentials,
+    Busy,
+    Unavailable,
+    Internal,
+}
+
+@derive(std.Json)
+priv struct LoginUser {
+    priv id: str,
+    priv email: str,
+    priv display_name: str,
+}
+
+priv struct IssuedSession {
+    priv user: LoginUser,
+    priv raw: [u8; 32],
+    priv expires_at: str,
+}
+
+pub fn make_dummy_password_hash() -> str needs { backend.security.Sodium } fails { backend.security.CryptoError } {
+    backend.security.hash_password(std.enc.base64_str(backend.security.generate_token(), .UrlNoPad))?
+}
+
+priv fn authenticate(email: str, password: str, dummy_hash: str, slots: std.sync.Semaphore, agent: Option<str>) -> IssuedSession needs { sql.Db, backend.security.Sodium } fails { LoginError } {
+    let credentials = backend.users.find_credentials(email) catch { error => fail login_database_error(error) }
+    let verified = verify_login_password(password, credentials, dummy_hash, slots)?
+    if !verified { fail .InvalidCredentials }
+    let .Some(user) = credentials else { fail .InvalidCredentials }
+
+    let raw = backend.security.generate_token()
+    let digest = backend.security.hash_token(raw) catch { error => fail login_crypto_error(error) }
+    let session = create_session(user.id, digest, agent) catch { error => fail login_database_error(error) }
+    IssuedSession {
+        user: LoginUser { id: user.id, email: user.email, display_name: user.display_name },
+        raw,
+        expires_at: session.expires_at,
+    }
+}
+
+priv fn verify_login_password(password: str, credentials: Option<backend.users.Credentials>, dummy_hash: str, slots: std.sync.Semaphore) -> bool needs { backend.security.Sodium } fails { LoginError } {
+    if !slots.try_acquire_one() { fail .Busy }
+    defer slots.release(1)
+    let hash = match credentials {
+        .Some(user) => user.password_hash.clone(),
+        .None => dummy_hash.clone(),
+    }
+    // Check stored hash metadata, but don't rewrite credentials on login in this milestone.
+    let _ = backend.security.password_needs_rehash(hash) catch { error => fail login_crypto_error(error) }
+    let verified = backend.security.verify_password(password, hash) catch { error => fail login_crypto_error(error) }
+    verified && credentials.is_some()
+}
+
+priv fn login_database_error(error: sql.Error) -> LoginError {
+    match error {
+        .Connection => .Unavailable,
+        .Busy => .Unavailable,
+        .Timeout => .Unavailable,
+        _ => .Internal,
+    }
+}
+
+priv fn login_crypto_error(error: backend.security.CryptoError) -> LoginError {
+    match error {
+        .Unavailable => .Unavailable,
+        .Invalid => .Internal,
+    }
+}

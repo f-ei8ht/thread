@@ -1,0 +1,13 @@
+namespace backend.security
+
+priv const CSRF_LABEL: str = "thread:session-csrf:v1"
+
+pub fn session_csrf_tag(key: [u8; 32]) -> [u8; 32] needs { Sodium } fails { CryptoError } {
+    let tag: [u8; 32] = [0u8; 32]
+    if Sodium.hmac_sha256(mut tag, CSRF_LABEL, CSRF_LABEL.len(), key) != 0 { fail .Unavailable }
+    tag
+}
+
+pub fn verify_session_csrf(key: [u8; 32], tag: [u8; 32]) -> bool needs { Sodium } {
+    Sodium.verify_hmac_sha256(tag, CSRF_LABEL, CSRF_LABEL.len(), key) == 0
+}

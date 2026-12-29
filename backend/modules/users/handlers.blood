@@ -1,0 +1,24 @@
+namespace backend.users
+
+@derive(std.Json)
+priv struct CurrentUser {
+    priv id: str,
+    priv email: str,
+    priv display_name: str,
+    priv email_verified: bool,
+    priv created_at: str,
+}
+
+priv layer CurrentUserHandler: backend.auth.ProtectedHandler needs { sql.Db } {
+    fn handle(_req: http.Request, identity: backend.auth.SessionIdentity) -> http.Response {
+        let user = find_by_id(identity.user_id) catch { err => return backend.auth.session_problem(backend.auth.session_database_error(err)) }
+        let .Some(record) = user else { return backend.auth.session_problem(.Unauthorized) }
+        http.Response.json(200, CurrentUser {
+            id: record.id,
+            email: record.email,
+            display_name: record.display_name,
+            email_verified: record.email_verified_at.is_some(),
+            created_at: record.created_at,
+        })
+    }
+}

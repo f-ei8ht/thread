@@ -62,7 +62,9 @@ jobs:
           BLOOD_NO_VERDICT_CACHE: '1'
         run: blood --frozen test --tag postgres
       - name: Smoke-test release
-        run: python3 backend/tests/integration/release_smoke.py backend/build/thread-backend
+        run: |
+          python3 backend/tests/integration/release_smoke.py backend/build/thread-backend \
+            docker compose -f compose.dev.yaml exec -T postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"
       - name: Verify migration rerun is a no-op
         run: |
           result=$(backend/build/thread-backend migrate 2>&1) || { printf '%s\n' "$result"; exit 1; }

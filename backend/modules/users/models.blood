@@ -11,7 +11,9 @@ pub struct User {
 }
 
 @derive(sql.Row)
-priv struct Credentials {
-    priv id: str,
-    priv password_hash: str,
+pub struct Credentials {
+    pub id: str,
+    pub email: str,
+    pub display_name: str,
+    pub password_hash: str,
 }

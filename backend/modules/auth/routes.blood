@@ -21,38 +21,50 @@ priv struct RegisteredAccount {
 }
 
 @derive(Copy)
-priv struct RegistrationWindow {
+priv struct AdmissionWindow {
     priv index: u64 = 0,
     priv count: u64 = 0,
 }
 
-priv fn allow_registration(mut window: RegistrationWindow, now: u64) -> bool {
+priv fn allow_attempt(mut window: AdmissionWindow, now: u64, limit: u64) -> bool {
     let index = now / WINDOW_NS
     if index != window.index {
         window.index = index
         window.count = 0
     }
-    if window.count >= WINDOW_ATTEMPTS { return false }
+    if window.count >= limit { return false }
     window.count += 1
     true
 }
 
-pub layer RegistrationRoutes: http.App needs { http.App, sql.Db, std.sys.Clock, backend.security.Sodium } {
-    let window: std.sync.Mutex<RegistrationWindow> = std.sync.Mutex.new(RegistrationWindow {})
+pub layer AuthRoutes(move config: backend.config.LoginConfig, move dummy_hash: str): http.App needs { http.App, sql.Db, std.sys.Clock, backend.security.Sodium } {
+    let registration: std.sync.Mutex<AdmissionWindow> = std.sync.Mutex.new(AdmissionWindow {})
+    let login: std.sync.Mutex<AdmissionWindow> = std.sync.Mutex.new(AdmissionWindow {})
     let slots: std.sync.Semaphore = std.sync.Semaphore.new(1)
+    let accounts: std.sync.Mutex<LoginWindow> = std.sync.Mutex.new(LoginWindow {})
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
         b.add(.Post, REGISTER_PATH, 0xfffffff0)?
+        b.add(.Post, LOGIN_PATH, 0xfffffff1)?
+        b.add(.Post, TOKEN_PATH, 0xfffffff2)?
+        add_session_routes(mut b)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        if req.match_status != 200 || req.method() != .Post || (req.route_pattern() ?? "") != REGISTER_PATH {
-            return http.App.handle(mut req)
+        if req.match_status != 200 { return http.App.handle(mut req) }
+        if is_session_route(req.route_id()) { return handle_session_route(req, config) }
+        if req.method() != .Post { return http.App.handle(mut req) }
+        let route = req.route_pattern() ?? ""
+        if route == REGISTER_PATH {
+            let allowed = registration.with { mut state => allow_attempt(mut state, std.sys.Clock.now(), WINDOW_ATTEMPTS) }
+            let response = if allowed { handle_registration(req, slots) } else { throttled("60") }
+            return response.with_header("Cache-Control", "no-store")
         }
-        let allowed = window.with { mut state => allow_registration(mut state, std.sys.Clock.now()) }
-        let response = if allowed { handle_registration(req, slots) } else { throttled("60") }
-        response.with_header("Cache-Control", "no-store")
+        if route == LOGIN_PATH || route == TOKEN_PATH {
+            return handle_login(req, route == LOGIN_PATH, config, dummy_hash, slots, login, accounts).with_header("Cache-Control", "no-store")
+        }
+        http.App.handle(mut req)
     }
 }
 
@@ -61,9 +73,7 @@ priv fn throttled(retry_after: str) -> http.Response {
 }
 
 priv fn handle_registration(req: http.Request, slots: std.sync.Semaphore) -> http.Response needs { sql.Db, backend.security.Sodium } {
-    let media_type = req.header("Content-Type") ?? ""
-    let base = media_type.split(";").get_cloned(0) ?? ""
-    if std.text.ascii_lower_str(base.trim()) != "application/json" { return http.Response.status_problem(422) }
+    if !has_json_body(req) { return http.Response.status_problem(422) }
     let text = std.text.from_utf8_slice(req.body_bytes()) catch { std.Malformed { .. } => return http.Response.status_problem(422) }
     let input = std.json.decode<RegistrationInput>(text) catch { std.json.Bad { .. } => return http.Response.status_problem(422) }
     let user = register(input.email, input.password, input.display_name, slots) catch {

@@ -1,0 +1,23 @@
+namespace backend.users
+
+priv const CURRENT_USER_PATH: str = "/api/v1/users/me"
+
+pub fn is_current_user_path(path: [u8]) -> bool {
+    std.bytes.eq(path, CURRENT_USER_PATH)
+}
+
+pub layer UserRoutes: http.App needs { http.App, sql.Db, backend.security.Sodium } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+        b.add(.Get, CURRENT_USER_PATH, 0xfffffff3)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.match_status != 200 || (req.route_pattern() ?? "") != CURRENT_USER_PATH {
+            return http.App.handle(mut req)
+        }
+        provide { CurrentUserHandler } {
+            backend.auth.with_session(req)
+        }
+    }
+}

@@ -1,0 +1,33 @@
+namespace backend.auth
+
+priv const LOGIN_PER_ACCOUNT: u64 = 8
+priv const LOGIN_PER_PROCESS: u64 = 30
+priv const LOGIN_BUCKETS: u64 = 1024
+
+priv struct LoginBucket {
+    priv key: str,
+    priv count: u64,
+}
+
+priv struct LoginWindow {
+    priv index: u64 = 0,
+    priv buckets: Vec<LoginBucket> = [],
+}
+
+priv fn allow_login(mut window: LoginWindow, key: str, now: u64, limit: u64) -> bool {
+    let index = now / WINDOW_NS
+    if index != window.index {
+        window.index = index
+        window.buckets.clear()
+    }
+    for bucket in mut window.buckets {
+        if bucket.key == key {
+            if bucket.count >= limit { return false }
+            bucket.count += 1
+            return true
+        }
+    }
+    if window.buckets.len() >= LOGIN_BUCKETS { return false }
+    window.buckets.push(LoginBucket { key: key.clone(), count: 1 })
+    true
+}

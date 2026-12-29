@@ -1,0 +1,184 @@
+namespace backend.auth
+
+priv const LOGIN_ORIGIN_FIXTURE: str = "https://thread.example.test"
+priv const LOGIN_PASSWORD_FIXTURE: str = "login password fixture"
+
+priv fn attempt_login(path: str, email: str, password: str) -> http.TestReq {
+    http.TestReq.post(path).json(LoginInput { email: email.clone(), password: password.clone() })
+}
+
+test "login endpoints enforce the browser transport boundary even when CORS allows the origin elsewhere" {
+    provide {
+        backend.security.Sodium, std.sys.Clock.Fixed, RejectDb(.Connection),
+        backend.server.Api.Live, backend.server.Api.Http.App,
+        AuthRoutes(backend.config.LoginConfig { browser_origin: .Some(LOGIN_ORIGIN_FIXTURE) }, ""),
+        backend.server.HttpPolicy(http.CorsConfig { allow_origins: [LOGIN_ORIGIN_FIXTURE], allow_methods: "POST", allow_headers: "Content-Type" }),
+    } {
+        for req in [
+            http.TestReq.post(LOGIN_PATH),
+            http.TestReq.post(LOGIN_PATH).header("Origin", "https://other.example.test"),
+            http.TestReq.post(LOGIN_PATH).header("Origin", LOGIN_ORIGIN_FIXTURE).header("oRiGiN", "null"),
+            http.TestReq.post(TOKEN_PATH).header("Origin", LOGIN_ORIGIN_FIXTURE),
+            http.TestReq.post(TOKEN_PATH).header("Sec-Fetch-Site", "same-origin"),
+        ] {
+            let response = http.call_req(req, backend.server.http_limits())
+            assert response.status == 403 && response.header("Cache-Control") == .Some("no-store")
+            assert !response.has_header("Access-Control-Allow-Origin") && !response.has_header("Set-Cookie")
+        }
+        for path in [LOGIN_PATH, TOKEN_PATH] {
+            let req = http.TestReq.options(path).header("Origin", LOGIN_ORIGIN_FIXTURE).header("Access-Control-Request-Method", "POST")
+            let response = http.call_req(req, backend.server.http_limits())
+            assert response.status == 405 && response.header("Cache-Control") == .Some("no-store")
+            assert !response.has_header("Access-Control-Allow-Origin")
+        }
+        let req = http.TestReq.post(LOGIN_PATH).header("Origin", LOGIN_ORIGIN_FIXTURE).body_json("{")
+        let invalid = http.call_req(req, backend.server.http_limits())
+        assert invalid.status == 422 && invalid.content_type() == .Some("application/problem+json")
+    }
+}
+
+test "login account quota covers both transports and normalized email" {
+    provide {
+        backend.security.Sodium, std.sys.Clock.Fixed, RejectDb(.Connection),
+        backend.server.Api.Live, backend.server.Api.Http.App,
+        AuthRoutes(backend.config.LoginConfig { browser_origin: .Some(LOGIN_ORIGIN_FIXTURE) }, ""),
+    } {
+        for _ in 0..LOGIN_PER_ACCOUNT {
+            let req = attempt_login(TOKEN_PATH, " PERSON@Example.Test ", LOGIN_PASSWORD_FIXTURE)
+            assert http.call_req(req, backend.server.http_limits()).status == 503
+        }
+        let browser = attempt_login(LOGIN_PATH, "person@example.test", LOGIN_PASSWORD_FIXTURE).header("Origin", LOGIN_ORIGIN_FIXTURE)
+        let limited = http.call_req(browser, backend.server.http_limits())
+        assert limited.status == 429 && limited.header("Retry-After") == .Some("60")
+        let other = attempt_login(TOKEN_PATH, "other@example.test", LOGIN_PASSWORD_FIXTURE)
+        assert http.call_req(other, backend.server.http_limits()).status == 503
+    }
+}
+
+test "registration and login reject multiple Content-Type fields" {
+    provide {
+        backend.security.Sodium, std.sys.Clock.Fixed, RejectDb(.Connection),
+        backend.server.Api.Live, backend.server.Api.Http.App,
+        AuthRoutes(backend.config.LoginConfig { browser_origin: .Some(LOGIN_ORIGIN_FIXTURE) }, ""),
+    } {
+        for path in [REGISTER_PATH, LOGIN_PATH, TOKEN_PATH] {
+            let req = http.TestReq.post(path)
+                .body_json(r#"{"email":"fixture@example.test","password":"synthetic password fixture","display_name":"Fixture"}"#)
+                .header("content-type", "text/plain")
+            let request = if path == LOGIN_PATH { req.clone().header("Origin", LOGIN_ORIGIN_FIXTURE) } else { req }
+            let response = http.call_req(request, backend.server.http_limits())
+            assert response.status == 422 && response.content_type() == .Some("application/problem+json")
+            assert response.header("Cache-Control") == .Some("no-store")
+        }
+    }
+}
+
+test "local login counts malformed requests, ignores forwarded headers and hides database failures" {
+    provide {
+        backend.security.Sodium, std.sys.Clock.Fixed, RejectDb(.Internal),
+        backend.server.Api.Live, backend.server.Api.Http.App, AuthRoutes(backend.config.LoginConfig {}, ""),
+    } {
+        assert http.call_req(http.TestReq.post(LOGIN_PATH), backend.server.http_limits()).status == 503
+        let req = attempt_login(TOKEN_PATH, "person@example.test", LOGIN_PASSWORD_FIXTURE)
+        let failure = http.call_req(req, backend.server.http_limits())
+        assert failure.status == 500 && failure.content_type() == .Some("application/problem+json")
+        assert failure.header("Cache-Control") == .Some("no-store")
+        assert !failure.body_text()?.contains(LOGIN_PASSWORD_FIXTURE) && !failure.body_text()?.contains("person@example.test")
+        for n in 1..LOGIN_PER_PROCESS {
+            let req = http.TestReq.post(TOKEN_PATH).body_json("{").header("X-Thread-Client-IP", "192.0.2.$n")
+            assert http.call_req(req, backend.server.http_limits()).status == 422
+        }
+        let req = http.TestReq.post(TOKEN_PATH).body_json("{").header("X-Forwarded-For", "192.0.2.200")
+        assert http.call_req(req, backend.server.http_limits()).status == 429
+    }
+}
+
+test "local HTTP browser cookie omits only Secure and uses the absolute stored expiry" {
+    provide { backend.security.Sodium } {
+        backend.security.initialize()?
+        let raw: [u8; 32] = [0; 32]
+        let token = std.enc.base64_str(raw, .UrlNoPad)
+        let issued = IssuedSession {
+            user: LoginUser { id: "fixture", email: "test@example.test", display_name: "Fixture" },
+            raw,
+            expires_at: "2027-01-28T12:00:00.125000Z",
+        }
+        let response = browser_login_response(move issued, false)
+        assert response.status == 200
+        assert response.header("Set-Cookie") == .Some("thread_session=$token; Path=/; SameSite=Lax; HttpOnly; Expires=Thu, 28 Jan 2027 12:00:00 GMT")
+    }
+}
+
+priv fn login_digest(token: str) -> [u8; 32] needs { backend.security.Sodium } fails { std.Malformed, backend.security.CryptoError } {
+    assert token.len() == 43
+    let raw: [u8; 32] = [0u8; 32]
+    assert std.enc.base64_decode_into(token, .UrlNoPad, mut raw)? == 32
+    assert std.enc.base64_str(raw, .UrlNoPad) == token
+    backend.security.hash_token(raw)?
+}
+
+@tag("postgres")
+test "login issues distinct cookie and bearer sessions and persists only the decoded token digests" {
+    provide {
+        backend.security.Sodium, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+    } {
+        backend.security.initialize()?
+        let dummy = make_dummy_password_hash()?
+        provide {
+            sql.pg.Open(backend.config.database()?), backend.server.Api.Live, backend.server.Api.Http.App,
+            AuthRoutes(backend.config.LoginConfig { browser_origin: .Some(LOGIN_ORIGIN_FIXTURE) }, move dummy),
+        } {
+            let key = std.Uuid.v4()?.text()
+            let email = "$key@example.test"
+            let hash = backend.security.hash_password(LOGIN_PASSWORD_FIXTURE)?
+            let user = backend.users.create(email, hash, "Fixture Account")?
+            let wrong = http.call_req(attempt_login(TOKEN_PATH, email, "wrong"), backend.server.http_limits())
+            let unknown = http.call_req(attempt_login(TOKEN_PATH, "$key@unknown.test", "wrong"), backend.server.http_limits())
+            assert wrong.status == 401 && unknown.status == 401
+            assert wrong.body_text()? == unknown.body_text()?
+            assert !wrong.has_header("Set-Cookie") && wrong.header("Cache-Control") == .Some("no-store")
+            assert sql.scalar<i64>("SELECT count(*) FROM thread.sessions WHERE user_id = $1", [sql.text(user.id)])? == 0
+
+            let agent = repeat_fixture("a", 300)
+            let req = attempt_login(LOGIN_PATH, " $key@EXAMPLE.TEST ", LOGIN_PASSWORD_FIXTURE)
+                .header("Origin", LOGIN_ORIGIN_FIXTURE).header("User-Agent", agent).header("X-Forwarded-Proto", "http")
+            let web = http.call_req(req, backend.server.http_limits())
+            assert web.status == 200 && web.header("Cache-Control") == .Some("no-store")
+            let web_body = web.json<BrowserLogin>()?
+            assert web_body.user.id == user.id && web_body.user.email == email && web_body.user.display_name == "Fixture Account"
+            let cookies = web.headers_all("Set-Cookie")
+            assert cookies.len() == 1
+            let cookie = cookies.get_cloned(0) ?? ""
+            assert cookie.contains("; Secure") && cookie.contains("; HttpOnly") && cookie.contains("; SameSite=Lax")
+            assert cookie.contains("; Path=/;") && !cookie.contains("Domain=")
+            let web_token = (cookie.split(";").get_cloned(0) ?? "").split("=").get_cloned(1) ?? ""
+            assert cookie.starts_with("thread_session=") && web_token.len() == 43
+            assert !web.body_text()?.contains(web_token) && web_body.csrf_token.len() == 43
+            assert web_body.csrf_token != web_token
+            let web_digest = login_digest(web_token)?
+            let .Some(web_row) = find_active_session(web_digest)? else { assert false; return }
+            assert web_row.user_id == user.id && web_row.expires_at == web_body.session.expires_at
+            assert cookie.contains("; Expires=") && cookie.ends_with(" GMT")
+            assert web_row.user_agent == .Some(repeat_fixture("a", 256))
+
+            let native = http.call_req(attempt_login(TOKEN_PATH, email, LOGIN_PASSWORD_FIXTURE), backend.server.http_limits())
+            assert native.status == 200 && native.header("Cache-Control") == .Some("no-store") && !native.has_header("Set-Cookie")
+            let result = native.json<NativeLogin>()?
+            assert result.token_type == "Bearer" && result.token != web_token && result.user.id == user.id
+            let digest = login_digest(result.token)?
+            let .Some(row) = find_active_session(digest)? else { assert false; return }
+            assert row.user_id == user.id && row.expires_at == result.expires_at && row.id != web_row.id
+            assert sql.scalar<bool>("""
+                SELECT count(*) = 2 AND bool_and(expires_at - created_at = interval '720 hours'
+                    AND last_seen_at = created_at AND revoked_at IS NULL AND octet_length(token_hash) = 32)
+                FROM thread.sessions WHERE user_id = $1
+                """, [sql.text(user.id)])?
+            assert sql.scalar<bool>("""
+                SELECT NOT EXISTS (SELECT FROM thread.sessions AS s
+                    WHERE user_id = $1 AND (position($2 in row_to_json(s)::text) > 0 OR position($3 in row_to_json(s)::text) > 0
+                        OR position($4 in row_to_json(s)::text) > 0))
+                """, [sql.text(user.id), sql.text(web_token), sql.text(result.token), sql.text(web_body.csrf_token)])?
+        }
+    }
+}

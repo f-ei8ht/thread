@@ -1,0 +1,114 @@
+namespace backend.auth
+
+priv const LOGIN_PATH: str = "/api/v1/auth/login"
+priv const TOKEN_PATH: str = "/api/v1/auth/token"
+priv const SESSION_COOKIE: str = "thread_session"
+
+@derive(std.Json)
+priv struct LoginInput {
+    priv email: str,
+    priv password: str,
+}
+
+@derive(std.Json)
+priv struct SessionExpiry {
+    priv expires_at: str,
+}
+
+@derive(std.Json)
+priv struct BrowserLogin {
+    priv user: LoginUser,
+    priv session: SessionExpiry,
+    priv csrf_token: str,
+}
+
+@derive(std.Json)
+priv struct NativeLogin {
+    priv token: str,
+    priv token_type: str,
+    priv expires_at: str,
+    priv user: LoginUser,
+}
+
+pub fn is_login_path(path: [u8]) -> bool {
+    std.bytes.eq(path, LOGIN_PATH) || std.bytes.eq(path, TOKEN_PATH)
+}
+
+priv fn header_present(req: http.Request, name: str) -> bool {
+    (try http.header(req.rx.view_of(), req.head(), name)).is_ok()
+}
+
+priv fn single_header(req: http.Request, name: str) -> Option<str> {
+    let rx = req.rx.view_of()
+    let head = req.head()
+    let span = http.header(rx, head, name) catch { std.NotFound { .. } => return .None }
+    if (try http.header_in(rx, after_header(head.headers, span), name)).is_ok() { return .None }
+    req.header(name)
+}
+
+priv fn has_json_body(req: http.Request) -> bool {
+    let .Some(media_type) = single_header(req, "Content-Type") else { return false }
+    let base = media_type.split(";").get_cloned(0) ?? ""
+    std.text.ascii_lower_str(base.trim()) == "application/json"
+}
+
+priv fn bounded_user_agent(req: http.Request) -> Option<str> {
+    let .Some(value) = req.header("User-Agent") else { return .None }
+    if value.is_empty() { return .None }
+    let bytes: [u8] = value
+    for byte in bytes {
+        if byte < 32 || byte == 127 { return .None }
+    }
+    .Some(value[..value.floor_char_boundary(std.num.min(value.len(), 256))].clone())
+}
+
+priv fn handle_login(req: http.Request, browser: bool, config: backend.config.LoginConfig, dummy_hash: str, slots: std.sync.Semaphore, admission: std.sync.Mutex<AdmissionWindow>, accounts: std.sync.Mutex<LoginWindow>) -> http.Response needs { sql.Db, std.sys.Clock, backend.security.Sodium } {
+    if browser {
+        let .Some(origin) = config.browser_origin else { return http.Response.status_problem(503) }
+        let .Some(actual) = single_header(req, "Origin") else { return http.Response.status_problem(403) }
+        if actual != origin { return http.Response.status_problem(403) }
+    } else {
+        if header_present(req, "Origin") || header_present(req, "Sec-Fetch-Site") { return http.Response.status_problem(403) }
+    }
+    let now = std.sys.Clock.now()
+    let allowed = admission.with { mut state => allow_attempt(mut state, now, LOGIN_PER_PROCESS) }
+    if !allowed { return throttled("60") }
+
+    if !has_json_body(req) { return http.Response.status_problem(422) }
+    let text = std.text.from_utf8_slice(req.body_bytes()) catch { std.Malformed { .. } => return http.Response.status_problem(422) }
+    let input = std.json.decode<LoginInput>(text) catch { std.json.Bad { .. } => return http.Response.status_problem(422) }
+    let email = backend.users.normalize_email(input.email)
+    if !valid_email(email) || input.password.is_empty() || input.password.len() > 512 { return http.Response.status_problem(422) }
+    let allowed_account = accounts.with { mut state => allow_login(mut state, email, now, LOGIN_PER_ACCOUNT) }
+    if !allowed_account { return throttled("60") }
+
+    let issued = authenticate(email, input.password, dummy_hash, slots, bounded_user_agent(req)) catch {
+        LoginError.InvalidCredentials => return http.Response.status_problem(401),
+        LoginError.Busy => return throttled("1"),
+        LoginError.Unavailable => return http.Response.status_problem(503),
+        LoginError.Internal => return http.Response.status_problem(500),
+    }
+    if browser { return browser_login_response(move issued, config.secure_cookie) }
+    http.Response.json(200, NativeLogin { token: std.enc.base64_str(issued.raw, .UrlNoPad), token_type: "Bearer", expires_at: issued.expires_at, user: issued.user })
+}
+
+priv fn format_session_cookie(value: str, secure: bool, max_age: Option<u64>) -> Option<str> {
+    http.Cookie.format(SESSION_COOKIE, value, http.CookieOptions { secure, max_age })
+}
+
+priv fn browser_login_response(move issued: IssuedSession, secure: bool) -> http.Response needs { backend.security.Sodium } {
+    let timestamp = std.time.parse_rfc3339(issued.expires_at) catch { std.Malformed { .. } => return http.Response.status_problem(500) }
+    let date = http.date_header(timestamp)
+    // The formatter returns the whole header line; Expires takes only its value.
+    let expires = std.text.from_utf8_slice(date[6..35]) catch { std.Malformed { .. } => return http.Response.status_problem(500) }
+    let .Some(cookie) = format_session_cookie(std.enc.base64_str(issued.raw, .UrlNoPad), secure, .None) else {
+        return http.Response.status_problem(500)
+    }
+    let tag = backend.security.session_csrf_tag(issued.raw) catch { err => return session_problem(session_crypto_error(err)) }
+    http.Response.json(200, BrowserLogin {
+        user: issued.user,
+        session: SessionExpiry { expires_at: issued.expires_at },
+        csrf_token: std.enc.base64_str(tag, .UrlNoPad),
+    })
+        .with_header("Set-Cookie", "$cookie; Expires=$expires")
+}

@@ -24,7 +24,7 @@ Compose runs only PostgreSQL, using the pinned `postgres:19.0-trixie` image and 
 
 Run `docker compose -f compose.dev.yaml down` from the project root to stop and remove the container while retaining the volume. Adding `-v` deletes the data. Credentials in `.env` apply when PostgreSQL initializes a fresh volume, not when it opens an existing one. Do not attach an older PostgreSQL major version's volume to this setup.
 
-`blood run -- migrate` applies the `thread` schema, users and sessions tables. Apply migrations before using registration. If no migrations are pending, the command reports `Applied 0 migration(s)`.
+`blood run -- migrate` applies the `thread` schema, users and sessions tables. Apply migrations before using registration or login. If no migrations are pending, the command reports `Applied 0 migration(s)`.
 
 In another terminal:
 
@@ -47,7 +47,7 @@ curl -i http://127.0.0.1:8080/api/v1/validate \
 
 Router misses (`404`), wrong methods (`405`, with `Allow`), and invalid JSON or a wrong JSON shape (`422`) use `application/problem+json`. Blood itself may answer errors detected before routing, such as `413` for an oversized body, using its own response format.
 
-CORS is off unless `CORS_ORIGIN` is set. For browser development, run `CORS_ORIGIN=http://localhost:3000 blood run`. Use one exact serialized origin (scheme and host, non-default port if needed, no trailing slash). The v1 CORS policy permits `POST` with `Content-Type`, no credentials. CORS limits cross-origin browser reads; it is not authentication.
+CORS is off unless `CORS_ORIGIN` is set. For browser development, run `CORS_ORIGIN=http://localhost:3000 blood run`. Use one exact serialized origin (scheme and host, non-default port if needed, no trailing slash). The v1 CORS policy permits `POST` with `Content-Type`, no credentials, and excludes login, session management, and `/api/v1/users/me`. CORS limits cross-origin browser reads; it is not authentication.
 
 The HTTP server caps decoded request bodies at 64 KiB and uses native deadlines: 15 seconds to receive the request, 5 seconds between reads after the first byte, and 10 seconds to write a response. These are connection I/O limits, not handler execution deadlines.
 
@@ -63,7 +63,54 @@ curl -i http://127.0.0.1:8080/api/v1/auth/register \
 
 `201 Created` returns `id`, normalized `email`, trimmed `display_name`, `email_verified: false`, and UTC `created_at`. It does not return a password hash or issue a session. The password must contain 15 to 128 Unicode code points (up to 512 UTF-8 bytes), with no trimming, normalization, or truncation. Display names must be 1 to 80 characters after trimming, without control characters. Email addresses use an ASCII dot-atom local part and a DNS-style domain, with a 254-byte total limit. Both parts are lowercased for identity and uniqueness.
 
-Errors use `application/problem+json`: `422` for invalid input, `409` for duplicate email, `429` with `Retry-After` for admission limits, `503` for unavailable dependencies, and `500` for unexpected failures. Login and sessions are not exposed over HTTP.
+Errors use `application/problem+json`: `422` for invalid input, `409` for duplicate email, `429` with `Retry-After` for admission limits, `503` for unavailable dependencies, and `500` for unexpected failures.
+
+## Log in and issue a session
+
+Both endpoints take `Content-Type: application/json` with `{"email":"fixture@example.test","password":"local test fixture password"}`. Email uses the registration normalization and validation rules. The password is verified as submitted, must not be empty, and is limited to 512 UTF-8 bytes.
+
+| Endpoint | `200 OK` JSON | Session delivery |
+| --- | --- | --- |
+| `POST /api/v1/auth/login` | `{"user":{"id":"…","email":"…","display_name":"…"},"session":{"expires_at":"…"},"csrf_token":"…"}` | `Set-Cookie: thread_session=…`, host-only, `HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/` |
+| `POST /api/v1/auth/token` | `{"token":"…","token_type":"Bearer","expires_at":"…","user":{"id":"…","email":"…","display_name":"…"}}` | Opaque token in JSON. Native clients should use OS credential storage and send `Authorization: Bearer <token>` to protected routes. |
+
+Both sessions expire 720 hours after issuance. Expiration is UTC RFC 3339, and the cookie expires at the database deadline, rounded down to a whole second. The browser's session credential is never included in JSON or exposed to JavaScript. The separate `csrf_token` is only for same-origin cookie-authenticated mutations and cannot authenticate API requests. No JWTs or refresh tokens are issued.
+
+Versioned login responses that reach the app use `Cache-Control: no-store`. Errors are problem JSON: `401` for unknown email or wrong password, `403` for a rejected origin or required proxy identity, `422` for invalid input, `429` with `Retry-After` for throttling, `503` when browser login is unconfigured or a dependency is unavailable, and `500` for unexpected failures.
+
+- Set `AUTH_BROWSER_ORIGIN` to the exact public HTTPS origin for browser login. Serve or proxy the API under that same origin. Missing, duplicate, or mismatched `Origin` headers are rejected. The native route rejects `Origin` and `Sec-Fetch-Site` and does not allow CORS.
+- For a local HTTP-only fixture, use `AUTH_LOCAL_HTTP=true AUTH_BROWSER_ORIGIN=http://127.0.0.1:8080 blood run`. `localhost` is also allowed. This explicit mode omits `Secure`. Do not use real credentials.
+- Local login shares one process-wide quota and ignores forwarded headers. `AUTH_TRUST_PROXY=true` is no longer accepted. See [SECURITY.md](SECURITY.md) for the local limits and public-launch requirements.
+
+## Read the current user
+
+`GET /api/v1/users/me` takes exactly one session credential: `Cookie: thread_session=<token>` for web or `Authorization: Bearer <token>` for native clients. The token must be 43 canonical unpadded base64url characters as issued at login. The browser must call the API under the same origin; this route does not opt into CORS.
+
+`200 OK` returns only `id`, `email`, `display_name`, `email_verified`, and `created_at` (UTC RFC 3339). The `HEAD` counterpart also requires authentication. The route uses `Cache-Control: no-store` and `application/problem+json` for errors:
+
+| Status | Meaning |
+| --- | --- |
+| `400` | Both transports, duplicate credentials, or a comma-joined credential header |
+| `401` | Missing or malformed credential, or an unknown, expired, revoked, or deleted-user session |
+| `503` | Database or required service unavailable |
+| `500` | Unexpected internal failure |
+
+Reading the profile does not update session activity or extend expiration.
+
+## Manage sessions
+
+All session endpoints require exactly one credential, use `Cache-Control: no-store`, and do not allow CORS. Desktop clients send `Authorization: Bearer <token>` without an `Origin` header. Cookie-authenticated mutations also require a single `Origin` exactly matching `AUTH_BROWSER_ORIGIN` and `X-Thread-CSRF` set to that session's `csrf_token` from browser login. Sign in again if the CSRF token is no longer available. A successful cookie mutation that revokes the current session clears `thread_session` with the same scope and security flags.
+
+| Method and path | Success | Behaviour |
+| --- | --- | --- |
+| `POST /api/v1/auth/logout` | `204 No Content` | Revoke the authenticating session only. No request body is needed or used. |
+| `POST /api/v1/auth/logout-all` | `204 No Content` | Atomically revoke all unrevoked sessions for the authenticated user visible to the update, including the current session. A concurrent login committed after the update starts may survive. |
+| `GET /api/v1/auth/sessions` | `200 OK` | Return `{"sessions":[{"id":"…","current":true,"user_agent":"…","created_at":"…","expires_at":"…"}]}`. Only active sessions belonging to this user appear. |
+| `DELETE /api/v1/auth/sessions/:id` | `204 No Content` | Revoke one active session owned by this user. The current session can be the target. |
+
+The list returns at most 50 entries with the current session first, then newest creation time first, then descending UUID for ties. There is no pagination yet. `user_agent` can be null; timestamps are UTC RFC 3339. Responses never include session credentials, stored digests, or `last_seen_at`. Session expiry stays absolute at 720 hours.
+
+Errors are problem JSON: `400` for malformed target UUID or ambiguous credentials, `401` for missing or invalid credentials, `403` for a rejected cookie mutation, `404` for a missing, foreign, expired, or already revoked target, `503` for unavailable dependencies, and `500` for unexpected failures. Repeating a delete with another valid credential returns `404`; retrying with a revoked credential returns `401`. Once a desktop client confirms logout, remove its local token from OS credential storage.
 
 ## Logs and request IDs
 
@@ -92,7 +139,7 @@ blood --frozen build --release -o build/thread-backend
 
 Run the binary with `./build/thread-backend`. The release profile changes how the binary is built; it does not make this localhost-only setup production-ready.
 
-`--frozen` uses the existing lockfile and package cache without fetching. Keep `package.blood` and `package.lock` together; run `blood pkg lock` when intentionally changing dependencies. Offline tests exercise routing, configuration and logging in-process. For PostgreSQL tests, export the database settings for a disposable Compose instance with its own empty volume. From `backend/`, run `blood --frozen run -- migrate`, then `BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --tag postgres`. The suite writes fixture users and sessions, so never point it at a database you want to keep. Coverage includes parameter binding, constraints, rollback, concurrent duplicate account creation, expiry and revocation. To smoke-test the release binary, run `python3 tests/integration/release_smoke.py build/thread-backend` from `backend/` while the disposable database is up. `blood lint --fix --dry-run` previews lint fixes; this release does not expose a standalone `blood fmt` command. See [ARCHITECTURE.md](ARCHITECTURE.md) for module boundaries and database design.
+`--frozen` uses the existing lockfile and package cache without fetching. Keep `package.blood` and `package.lock` together; run `blood pkg lock` when intentionally changing dependencies. Offline tests exercise routing, configuration and logging in-process. For PostgreSQL tests, export the database settings for a disposable Compose instance with its own empty volume. From `backend/`, run `blood --frozen run -- migrate`, then `BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --tag postgres`. The suite writes fixture users and sessions, so never point it at a database you want to keep. Coverage includes parameter binding, constraints, rollback, concurrent duplicate account creation, expiry and revocation. From `backend/`, run `python3 tests/integration/release_smoke.py build/thread-backend` while the disposable database is up and `psql` is on your `PATH`. The smoke test exercises two users, both login transports, protected profile reads, stored digests, listing, single and concurrent revocation, logout-all, cookie clearing, and CSRF rejection. To use the container's `psql` instead, append `docker compose -f ../compose.dev.yaml exec -T postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"`. `blood lint --fix --dry-run` previews lint fixes; this release does not expose a standalone `blood fmt` command. See [ARCHITECTURE.md](ARCHITECTURE.md) for module boundaries and database design.
 
 ## CI and security
 

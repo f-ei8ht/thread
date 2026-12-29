@@ -16,7 +16,7 @@ priv fn register_request(body: str) -> http.TestReq {
 test "registration rejects invalid input without disclosing request values" {
     provide {
         backend.security.Sodium, std.sys.Clock.Fixed, RejectDb(.Internal),
-        backend.server.Api.Live, backend.server.Api.Http.App, RegistrationRoutes,
+        backend.server.Api.Live, backend.server.Api.Http.App, AuthRoutes(backend.config.LoginConfig {}, ""),
         backend.server.HttpPolicy(http.CorsConfig {}),
     } {
         for body in [
@@ -40,7 +40,7 @@ test "registration rejects invalid input without disclosing request values" {
 test "registration rate limit bounds work and sends Retry-After" {
     provide {
         backend.security.Sodium, std.sys.Clock.Fixed, RejectDb(.Internal),
-        backend.server.Api.Live, backend.server.Api.Http.App, RegistrationRoutes,
+        backend.server.Api.Live, backend.server.Api.Http.App, AuthRoutes(backend.config.LoginConfig {}, ""),
     } {
         for _ in 0..WINDOW_ATTEMPTS {
             assert http.call_req(register_request("{"), backend.server.http_limits()).status == 422
@@ -50,14 +50,14 @@ test "registration rate limit bounds work and sends Retry-After" {
         assert response.header("Retry-After") == .Some("60")
         assert response.content_type() == .Some("application/problem+json")
     }
-    let window = RegistrationWindow { count: WINDOW_ATTEMPTS }
-    let denied = allow_registration(mut window, WINDOW_NS - 1)
-    let allowed = allow_registration(mut window, WINDOW_NS)
+    let window = AdmissionWindow { count: WINDOW_ATTEMPTS }
+    let denied = allow_attempt(mut window, WINDOW_NS - 1, WINDOW_ATTEMPTS)
+    let allowed = allow_attempt(mut window, WINDOW_NS, WINDOW_ATTEMPTS)
     assert !denied && allowed
 }
 
 priv fn database_error_response(error: sql.Error) -> http.TestRes needs { backend.security.Sodium, std.sys.Clock } {
-    provide { RejectDb(error), backend.server.Api.Live, backend.server.Api.Http.App, RegistrationRoutes } {
+    provide { RejectDb(error), backend.server.Api.Live, backend.server.Api.Http.App, AuthRoutes(backend.config.LoginConfig {}, "") } {
         let body = r#"{"email":"person@example.test","password":"private-fixture-password","display_name":"Fixture"}"#
         http.call_req(register_request(body), backend.server.http_limits())
     }
@@ -85,7 +85,7 @@ test "registration stores only a password hash and issues no session" {
         std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
     } {
         backend.security.initialize()?
-        provide { sql.pg.Open(backend.config.database()?), backend.server.Api.Live, backend.server.Api.Http.App, RegistrationRoutes } {
+        provide { sql.pg.Open(backend.config.database()?), backend.server.Api.Live, backend.server.Api.Http.App, AuthRoutes(backend.config.LoginConfig {}, "") } {
             let key = std.Uuid.v4()?.text()
             let request: RegistrationInput = RegistrationInput {
                 email: " $key@EXAMPLE.TEST ", password: "a synthetic long password", display_name: " Fixture ",

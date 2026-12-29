@@ -1,0 +1,156 @@
+namespace backend.auth
+
+@derive(Copy, Eq)
+pub enum SessionTransport {
+    Cookie,
+    Bearer,
+}
+
+pub struct SessionIdentity {
+    pub user_id: str,
+    pub session_id: str,
+    pub transport: SessionTransport,
+}
+
+@derive(Copy)
+pub enum SessionError {
+    Ambiguous,
+    Unauthorized,
+    Forbidden,
+    Unavailable,
+    Internal,
+}
+
+priv const SESSION_TOKEN_LENGTH: u64 = 43
+priv const BEARER_PREFIX: str = "Bearer "
+priv const CSRF_HEADER: str = "X-Thread-CSRF"
+
+priv enum SessionUse {
+    Read,
+    Mutation(Option<str>),
+}
+
+priv fn after_header(headers: std.bytes.Span, value: std.bytes.Span) -> std.bytes.Span {
+    let after = value.off + value.len
+    std.bytes.Span { off: after, len: headers.off + headers.len - after }
+}
+
+priv fn session_cookie(req: http.Request) -> Option<std.bytes.Span> fails { SessionError } {
+    let rx = req.rx.view_of()
+    let remaining = req.head().headers
+    let token: Option<std.bytes.Span> = .None
+    loop {
+        let span = http.header_in(rx, remaining, "Cookie") catch { std.NotFound { .. } => return token }
+        let at = span.off.to_u64()
+        let end = at + span.len.to_u64()
+        if std.bytes.find_byte(rx, at, end, 44) < end { fail .Ambiguous }
+        while at < end {
+            let stop = std.bytes.find_byte(rx, at, end, 59)
+            let part = rx[at..stop]
+            let leading = std.bytes.trim_ascii_start(part)
+            let pair = std.bytes.trim_ascii_end(leading)
+            let eq = std.bytes.find_byte(pair, 0, pair.len, 61)
+            let name = pair[..eq]
+            if std.bytes.eq(std.bytes.trim_ascii_end(name), SESSION_COOKIE) {
+                if token.is_some() { fail .Ambiguous }
+                // Keep malformed occurrences so they still count as competing credentials.
+                token = if eq < pair.len && std.bytes.eq(name, SESSION_COOKIE) {
+                    let start = at + part.len - leading.len + eq + 1
+                    .Some(std.bytes.Span { off: start.to_u32(), len: (pair.len - eq - 1).to_u32() })
+                } else {
+                    .Some(std.bytes.Span { off: 0, len: 0 })
+                }
+            }
+            at = stop + 1
+        }
+        remaining = after_header(remaining, span)
+    }
+}
+
+priv fn read_session_credential(req: http.Request, mut raw: [u8; 32]) -> SessionTransport fails { SessionError } {
+    let rx = req.rx.view_of()
+    let headers = req.head().headers
+    let authorization = try http.header_in(rx, headers, "Authorization")
+    let cookie = session_cookie(req)?
+    if authorization is .Ok(span) {
+        if cookie.is_some() || (try http.header_in(rx, after_header(headers, span), "Authorization")).is_ok() { fail .Ambiguous }
+        let start = span.off.to_u64()
+        let value = rx[start..start + span.len.to_u64()]
+        if std.bytes.find_byte_opt(value, 44).is_some() { fail .Ambiguous }
+        let prefix_len = BEARER_PREFIX.len()
+        if value.len != prefix_len + SESSION_TOKEN_LENGTH || !std.bytes.eq_ignore_ascii_case(value, 0, prefix_len, BEARER_PREFIX) {
+            fail .Unauthorized
+        }
+        decode_session_token(value[prefix_len..], mut raw)?
+        return .Bearer
+    }
+    let .Some(span) = cookie else { fail .Unauthorized }
+    let start = span.off.to_u64()
+    decode_session_token(rx[start..start + span.len.to_u64()], mut raw)?
+    .Cookie
+}
+
+priv fn decode_session_token(encoded: [u8], mut raw: [u8; 32]) fails { SessionError } {
+    if encoded.len != SESSION_TOKEN_LENGTH { fail .Unauthorized }
+    let decoded = std.enc.base64_decode_into(encoded, .UrlNoPad, mut raw) catch { std.Malformed { .. } => fail SessionError.Unauthorized }
+    if decoded != 32 { fail .Unauthorized }
+}
+
+pub service ProtectedHandler {
+    fn handle(req: http.Request, identity: SessionIdentity) -> http.Response
+}
+
+pub fn with_session(req: http.Request) -> http.Response needs { ProtectedHandler, sql.Db, backend.security.Sodium } {
+    with_session_policy(req, .Read)
+}
+
+priv fn with_session_policy(req: http.Request, policy: SessionUse) -> http.Response needs { ProtectedHandler, sql.Db, backend.security.Sodium } {
+    let identity = require_session(req, policy) catch { err => return session_problem(err).with_header("Cache-Control", "no-store") }
+    ProtectedHandler.handle(req, identity).with_header("Cache-Control", "no-store")
+}
+
+priv fn require_session(req: http.Request, policy: SessionUse) -> SessionIdentity needs { sql.Db, backend.security.Sodium } fails { SessionError } {
+    let raw: [u8; 32] = [0u8; 32]
+    let transport = read_session_credential(req, mut raw)?
+    let digest = backend.security.hash_token(raw) catch { err => fail session_crypto_error(err) }
+    let session = find_active_session(digest) catch { err => fail session_database_error(err) }
+    let .Some(active) = session else { fail .Unauthorized }
+    if transport == .Cookie {
+        if policy is .Mutation(origin) { verify_cookie_mutation(req, origin, raw)? }
+    }
+    SessionIdentity { user_id: active.user_id, session_id: active.id, transport }
+}
+
+priv fn verify_cookie_mutation(req: http.Request, origin: Option<str>, raw: [u8; 32]) needs { backend.security.Sodium } fails { SessionError } {
+    let .Some(expected) = origin else { fail .Forbidden }
+    let .Some(actual) = single_header(req, "Origin") else { fail .Forbidden }
+    if actual != expected { fail .Forbidden }
+    let .Some(encoded) = single_header(req, CSRF_HEADER) else { fail .Forbidden }
+    let tag: [u8; 32] = [0u8; 32]
+    decode_session_token(encoded, mut tag) catch { _ => fail SessionError.Forbidden }
+    if !backend.security.verify_session_csrf(raw, tag) { fail .Forbidden }
+}
+
+priv fn session_crypto_error(err: backend.security.CryptoError) -> SessionError {
+    match err {
+        .Unavailable => .Unavailable,
+        .Invalid => .Internal,
+    }
+}
+
+pub fn session_database_error(err: sql.Error) -> SessionError {
+    match err {
+        .Connection | .Busy | .Timeout => .Unavailable,
+        _ => .Internal,
+    }
+}
+
+pub fn session_problem(err: SessionError) -> http.Response {
+    match err {
+        .Ambiguous => http.Response.status_problem(400),
+        .Unauthorized => http.Response.status_problem(401).with_header("WWW-Authenticate", "Bearer"),
+        .Forbidden => http.Response.status_problem(403),
+        .Unavailable => http.Response.status_problem(503),
+        .Internal => http.Response.status_problem(500),
+    }
+}

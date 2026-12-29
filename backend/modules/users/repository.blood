@@ -23,7 +23,7 @@ priv fn find_by_id(id: str) -> Option<User> needs { sql.Db } fails { sql.Error }
         """, [sql.text(id)])?
 }
 
-priv fn find_credentials(email: str) -> Option<Credentials> needs { sql.Db } fails { sql.Error } {
-    sql.query_opt<Credentials>("SELECT id, password_hash FROM thread.users WHERE email = $1",
+pub fn find_credentials(email: str) -> Option<Credentials> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<Credentials>("SELECT id, email, display_name, password_hash FROM thread.users WHERE email = $1",
         [sql.text(normalize_email(email))])?
 }

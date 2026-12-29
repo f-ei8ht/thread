@@ -1,0 +1,50 @@
+namespace backend.users
+
+@derive(std.Json)
+priv struct ProfileTokenFixture {
+    priv token: str,
+}
+
+@tag("postgres")
+test "GET users me uses the authenticated user ID, not request parameters" {
+    provide {
+        backend.security.Sodium, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+    } {
+        backend.security.initialize()?
+        let dummy = backend.auth.make_dummy_password_hash()?
+        provide {
+            sql.pg.Open(backend.config.database()?), backend.server.Api.Live, backend.server.Api.Http.App,
+            backend.auth.AuthRoutes(backend.config.LoginConfig {}, move dummy), UserRoutes,
+            backend.server.HttpPolicy(http.CorsConfig { allow_origins: ["https://thread.example.test"], allow_methods: "POST", allow_headers: "Content-Type" }),
+        } {
+            let key = std.Uuid.v4()?.text()
+            let password = "profile synthetic password"
+            let email = "$key@example.test"
+            let hash = backend.security.hash_password(password)?
+            let account = create(email, hash, "My profile")?
+            let other = create("$key@other.test", hash, "Other profile")?
+            let _ = sql.exec("UPDATE thread.users SET email_verified_at = statement_timestamp() WHERE id = $1", [sql.text(account.id)])?
+            let login_body = r#"{"email":"EMAIL","password":"PASSWORD"}"#.replace("EMAIL", email).replace("PASSWORD", password)
+            let login = http.call_req(http.TestReq.post("/api/v1/auth/token").body_json(login_body), backend.server.http_limits())
+            assert login.status == 200
+            let session = login.json<ProfileTokenFixture>()?
+
+            for method in [http.Method.Get, http.Method.Head] {
+                let denied = http.call_req(http.TestReq.new(method, CURRENT_USER_PATH), backend.server.http_limits())
+                assert denied.status == 401 && denied.header("Cache-Control") == .Some("no-store")
+            }
+            let req = http.TestReq.get("$CURRENT_USER_PATH?user_id=${other.id}").bearer(session.token).header("Origin", "https://thread.example.test")
+            let response = http.call_req(req, backend.server.http_limits())
+            assert response.status == 200 && response.header("Cache-Control") == .Some("no-store")
+            assert !response.has_header("Access-Control-Allow-Origin") && !response.has_header("Set-Cookie")
+            let profile = response.json<CurrentUser>()?
+            assert profile.id == account.id && profile.email == email && profile.display_name == "My profile"
+            assert profile.email_verified && profile.created_at == account.created_at
+            let body = response.body_text()?
+            assert !body.contains("password") && !body.contains("token") && !body.contains("updated_at")
+            assert !body.contains(session.token) && !body.contains(other.id)
+            assert sql.scalar<bool>("SELECT last_seen_at = created_at FROM thread.sessions WHERE user_id = $1", [sql.text(account.id)])?
+        }
+    }
+}

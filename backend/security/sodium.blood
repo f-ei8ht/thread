@@ -13,6 +13,8 @@ pub shareable extern service Sodium {
     priv fn needs_rehash(@ptr hash: [u8], ops: u64, memory: std.ffi.CSize) -> i32 = "crypto_pwhash_str_needs_rehash"
     priv fn random(@ptr mut out: [u8], size: std.ffi.CSize) = "randombytes_buf"
     priv fn sha256(@ptr mut out: [u8], @ptr input: [u8], size: u64) -> i32 = "crypto_hash_sha256"
+    priv fn hmac_sha256(@ptr mut out: [u8], @ptr input: [u8], size: u64, @ptr key: [u8]) -> i32 = "crypto_auth_hmacsha256"
+    priv fn verify_hmac_sha256(@ptr tag: [u8], @ptr input: [u8], size: u64, @ptr key: [u8]) -> i32 = "crypto_auth_hmacsha256_verify"
     priv fn wipe(@ptr mut out: [u8], size: std.ffi.CSize) = "sodium_memzero"
 }
 

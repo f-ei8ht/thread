@@ -1,0 +1,101 @@
+namespace backend.auth
+
+priv const LOGOUT_PATH: str = "/api/v1/auth/logout"
+priv const LOGOUT_ALL_PATH: str = "/api/v1/auth/logout-all"
+priv const SESSIONS_PATH: str = "/api/v1/auth/sessions"
+priv const SESSION_PATH: str = "/api/v1/auth/sessions/{id}"
+priv const SESSION_PREFIX: str = "/api/v1/auth/sessions/"
+
+priv const LOGOUT_ROUTE: u32 = 0xfffffff4
+priv const LOGOUT_ALL_ROUTE: u32 = 0xfffffff5
+priv const SESSIONS_ROUTE: u32 = 0xfffffff6
+priv const REVOKE_SESSION_ROUTE: u32 = 0xfffffff7
+
+@derive(std.Json)
+priv struct SessionItem {
+    priv id: str,
+    priv current: bool,
+    priv user_agent: Option<str>,
+    priv created_at: str,
+    priv expires_at: str,
+}
+
+@derive(std.Json)
+priv struct SessionList {
+    priv sessions: Vec<SessionItem>,
+}
+
+pub fn is_session_management_path(path: [u8]) -> bool {
+    let prefix_length = SESSION_PREFIX.len()
+    std.bytes.eq(path, LOGOUT_PATH) || std.bytes.eq(path, LOGOUT_ALL_PATH) || std.bytes.eq(path, SESSIONS_PATH)
+        || (path.len >= prefix_length && std.bytes.eq(path[..prefix_length], SESSION_PREFIX))
+}
+
+priv fn add_session_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Post, LOGOUT_PATH, LOGOUT_ROUTE)?
+    b.add(.Post, LOGOUT_ALL_PATH, LOGOUT_ALL_ROUTE)?
+    b.add(.Get, SESSIONS_PATH, SESSIONS_ROUTE)?
+    b.add(.Delete, SESSION_PATH, REVOKE_SESSION_ROUTE)?
+}
+
+priv fn is_session_route(id: u32) -> bool {
+    id == LOGOUT_ROUTE || id == LOGOUT_ALL_ROUTE || id == SESSIONS_ROUTE || id == REVOKE_SESSION_ROUTE
+}
+
+priv fn handle_session_route(req: http.Request, config: backend.config.LoginConfig) -> http.Response needs { sql.Db, backend.security.Sodium } {
+    provide { ManageSessions(config.secure_cookie) } {
+        if req.route_id() == SESSIONS_ROUTE { return with_session(req) }
+        with_session_policy(req, .Mutation(config.browser_origin.clone()))
+    }
+}
+
+priv layer ManageSessions(secure_cookie: bool): ProtectedHandler needs { sql.Db } {
+    fn handle(req: http.Request, identity: SessionIdentity) -> http.Response {
+        let result = manage_sessions(req, identity, secure_cookie) catch { err => return session_problem(session_database_error(err)) }
+        result
+    }
+}
+
+priv fn manage_sessions(req: http.Request, identity: SessionIdentity, secure_cookie: bool) -> http.Response needs { sql.Db } fails { sql.Error } {
+    match req.route_id() {
+        SESSIONS_ROUTE => session_list_response(identity)?,
+        LOGOUT_ROUTE => {
+            let _ = revoke_session(identity.user_id, identity.session_id)?
+            revoked_response(identity.transport == .Cookie, secure_cookie)
+        },
+        LOGOUT_ALL_ROUTE => {
+            revoke_all_sessions(identity.user_id)?
+            revoked_response(identity.transport == .Cookie, secure_cookie)
+        },
+        REVOKE_SESSION_ROUTE => {
+            let input = req.param(0) ?? ""
+            let id = std.Uuid.parse(input) catch { std.Malformed { .. } => return http.Response.status_problem(400) }
+            let canonical = id.text()
+            if !revoke_session(identity.user_id, canonical)? { return http.Response.status_problem(404) }
+            revoked_response(identity.transport == .Cookie && canonical == identity.session_id, secure_cookie)
+        },
+        _ => http.Response.status_problem(404),
+    }
+}
+
+priv fn session_list_response(identity: SessionIdentity) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let rows = list_active_sessions(identity.user_id, identity.session_id)?
+    let sessions = Vec.with_capacity<SessionItem>(rows.len())
+    for row in rows {
+        sessions.push(SessionItem {
+            id: row.id.clone(),
+            current: row.id == identity.session_id,
+            user_agent: row.user_agent.clone(),
+            created_at: row.created_at.clone(),
+            expires_at: row.expires_at.clone(),
+        })
+    }
+    http.Response.json(200, SessionList { sessions })
+}
+
+priv fn revoked_response(clear_cookie: bool, secure: bool) -> http.Response {
+    let response = http.Response.empty(204)
+    if !clear_cookie { return response }
+    let .Some(cookie) = format_session_cookie("", secure, .Some(0)) else { return http.Response.status_problem(500) }
+    response.with_header("Set-Cookie", "$cookie; Expires=Thu, 01 Jan 1970 00:00:00 GMT")
+}

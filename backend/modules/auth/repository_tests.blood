@@ -62,3 +62,79 @@ test "sessions persist digests, enforce ownership, and stop authenticating on ex
         }
     }
 }
+
+@tag("postgres")
+test "active session list is bounded with the current session first and deterministic ties" {
+    provide {
+        std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+    } {
+        provide { sql.pg.Open(backend.config.database()?) } {
+            let user = create_user_fixture("List bound")?
+            let current = create_session(user, fixture_digest()?, .None)?
+            let _ = sql.exec("""
+                INSERT INTO thread.sessions (user_id, token_hash, expires_at)
+                SELECT $1::uuid, uuid_send($1::uuid) || int8send(n) || int8send(n), statement_timestamp() + interval '720 hours'
+                FROM generate_series(1::bigint, 55::bigint) AS n
+                """, [sql.text(user)])?
+            let list = list_active_sessions(user, current.id)?
+            assert list.len() == 50 && list[0].id == current.id
+            for i in 2..list.len() { assert list[i - 1].id > list[i].id }
+            let repeated = list_active_sessions(user, current.id)?
+            assert repeated[49].id == list[49].id
+        }
+    }
+}
+
+priv fn contend_revocation(ready: std.sync.Latch, user: str, target: str) -> bool needs { sql.Db } {
+    if !ready.wait_timeout(std.time.seconds(4)) { return false }
+    (try revoke_session(user, target)) is .Ok(false)
+}
+
+priv fn hold_revocation(ready: std.sync.Latch, user: str, target: str) -> bool needs { sql.Db, std.tasks.Tasks } fails { sql.Error, std.tasks.Cancelled } {
+    sql.tx() { mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            let revoked = revoke_session(user, target)?
+            ready.count_down()
+            let observed = false
+            for _ in 0..150 {
+                observed = sql.scalar<bool>("""
+                    SELECT EXISTS (
+                        SELECT 1 FROM pg_locks AS held
+                        JOIN pg_locks AS waiter ON waiter.transactionid = held.transactionid
+                        WHERE held.pid = pg_backend_pid() AND held.granted AND NOT waiter.granted
+                          AND held.locktype = 'transactionid' AND waiter.locktype = 'transactionid'
+                    )
+                    """, [])?
+                if observed { break }
+                std.tasks.sleep(std.time.millis(10))?
+            }
+            revoked && observed
+        }
+    }?
+}
+
+@tag("postgres")
+test "concurrent session revocation waits and only the first request wins" {
+    provide {
+        std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let config = backend.config.database()?
+        config.max_size = 2
+        provide { sql.pg.Open(config) } {
+            let user = create_user_fixture("Concurrent revoke")?
+            let digest = fixture_digest()?
+            let target = create_session(user, digest, .None)?
+            let ready = std.sync.Latch.new(1)
+            scope {
+                let contender = fork { contend_revocation(ready, user, target.id) }
+                let observed: Option<bool> = try hold_revocation(ready, user, target.id)
+                assert std.tasks.Task.join_ok(move contender)
+                assert observed is .Some(true)
+            }
+            assert find_active_session(digest)?.is_none()
+        }
+    }
+}

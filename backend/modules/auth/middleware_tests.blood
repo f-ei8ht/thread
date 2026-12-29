@@ -1,0 +1,151 @@
+namespace backend.auth
+
+priv const SESSION_PROBE_PATH: str = "/_test/session"
+
+@derive(std.Json)
+priv struct IdentityFixture {
+    priv user_id: str,
+    priv session_id: str,
+    priv transport: str,
+}
+
+priv layer IdentityProbe: ProtectedHandler {
+    fn handle(_req: http.Request, identity: SessionIdentity) -> http.Response {
+        let transport = if identity.transport == .Bearer { "bearer" } else { "cookie" }
+        http.Response.json(200, IdentityFixture { user_id: identity.user_id.clone(), session_id: identity.session_id.clone(), transport })
+    }
+}
+
+priv layer SessionProbeRoutes: http.App needs { backend.security.Sodium, sql.Db } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, SESSION_PROBE_PATH, 1)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        provide { IdentityProbe } { with_session(req) }
+    }
+}
+
+priv fn probe_session() -> http.TestReq { http.TestReq.get(SESSION_PROBE_PATH) }
+
+priv fn cookie_probe(token: str) -> http.TestReq {
+    probe_session().header("Cookie", "theme=dark; $SESSION_COOKIE=$token")
+}
+
+priv fn call_probe(req: http.TestReq) -> http.TestRes needs { http.App } {
+    http.call_req(req, backend.server.http_limits())
+}
+
+test "session gate rejects missing, malformed and noncanonical credentials before lookup" {
+    provide { backend.security.Sodium, RejectDb(.Connection), SessionProbeRoutes } {
+        let canonical = std.enc.base64_str([0u8; 32], .UrlNoPad)
+        let prefix = canonical[..42]
+        let noncanonical = "${prefix}B"
+        for req in [
+            probe_session(),
+            probe_session().header("Cookie", "theme=dark"),
+            probe_session().header("Authorization", "Basic $canonical"),
+            probe_session().header("Authorization", "Bearer  $canonical"),
+            probe_session().header("Authorization", "€Bearer $prefix"),
+            probe_session().bearer("short"),
+            probe_session().bearer("$canonical="),
+            probe_session().bearer(noncanonical),
+            cookie_probe("${prefix}+"),
+            cookie_probe("\"$canonical\""),
+            probe_session().header("Cookie", SESSION_COOKIE),
+            probe_session().header("Cookie", "$SESSION_COOKIE= $canonical"),
+        ] {
+            let response = call_probe(req)
+            assert response.status == 401 && response.content_type() == .Some("application/problem+json")
+            assert response.header("WWW-Authenticate") == .Some("Bearer")
+            assert response.header("Cache-Control") == .Some("no-store")
+            assert !response.body_text()?.contains(canonical)
+        }
+    }
+}
+
+test "session gate rejects multiple credentials without choosing a preferred transport" {
+    provide { backend.security.Sodium, RejectDb(.Connection), SessionProbeRoutes } {
+        let token = std.enc.base64_str([0u8; 32], .UrlNoPad)
+        for req in [
+            cookie_probe(token).bearer(token),
+            cookie_probe("broken").bearer("broken"),
+            probe_session().bearer(token).header("authorization", "Bearer $token"),
+            probe_session().header("Authorization", "").header("authorization", "Bearer $token"),
+            probe_session().header("Authorization", "Bearer $token, Bearer $token"),
+            probe_session().header("Cookie", "$SESSION_COOKIE=$token; $SESSION_COOKIE=$token"),
+            cookie_probe(token).header("cookie", "$SESSION_COOKIE=$token"),
+            probe_session().header("Cookie", "$SESSION_COOKIE=; $SESSION_COOKIE=$token"),
+            probe_session().header("Cookie", "$SESSION_COOKIE=$token, $SESSION_COOKIE=$token"),
+        ] {
+            let response = call_probe(req)
+            assert response.status == 400 && response.content_type() == .Some("application/problem+json")
+            assert response.header("Cache-Control") == .Some("no-store")
+            assert !response.body_text()?.contains(token)
+        }
+    }
+}
+
+test "well-formed credentials preserve database failure status without disclosing the token" {
+    provide { backend.security.Sodium } {
+        backend.security.initialize()?
+        let token = std.enc.base64_str([0u8; 32], .UrlNoPad)
+        provide { RejectDb(.Connection), SessionProbeRoutes } {
+            let bearer = probe_session().header("Authorization", "bEaReR $token").header("Cookie", "theme=dark")
+            let split_cookie = probe_session().header("Cookie", "theme=dark").header("Cookie", "$SESSION_COOKIE=$token")
+            for req in [bearer, split_cookie] {
+                let response = call_probe(req)
+                assert response.status == 503 && response.content_type() == .Some("application/problem+json")
+                assert response.header("Cache-Control") == .Some("no-store")
+                assert !response.body_text()?.contains(token)
+            }
+        }
+        provide { RejectDb(.Internal), SessionProbeRoutes } {
+            let failed = call_probe(probe_session().bearer(token))
+            assert failed.status == 500 && failed.content_type() == .Some("application/problem+json")
+        }
+    }
+}
+
+@tag("postgres")
+test "session gate supplies typed identity for both transports and rejects invalidated sessions" {
+    provide {
+        backend.security.Sodium, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+    } {
+        backend.security.initialize()?
+        provide { sql.pg.Open(backend.config.database()?), SessionProbeRoutes } {
+            let user_id = create_user_fixture("Probe")?
+            let raw = backend.security.generate_token()
+            let token = std.enc.base64_str(raw, .UrlNoPad)
+            let active = create_session(user_id, backend.security.hash_token(raw)?, .None)?
+            let cookie = call_probe(cookie_probe(token))
+            let bearer = call_probe(probe_session().bearer(token))
+            assert cookie.status == 200 && bearer.status == 200
+            let via_cookie = cookie.json<IdentityFixture>()?
+            let via_bearer = bearer.json<IdentityFixture>()?
+            assert via_cookie.user_id == user_id && via_bearer.user_id == user_id
+            assert via_cookie.session_id == active.id && via_bearer.session_id == active.id
+            assert via_cookie.transport == "cookie" && via_bearer.transport == "bearer"
+            assert !cookie.body_text()?.contains(token) && !bearer.body_text()?.contains(token)
+
+            let unknown = std.enc.base64_str(backend.security.generate_token(), .UrlNoPad)
+            assert call_probe(probe_session().bearer(unknown)).status == 401
+            assert revoke_session(user_id, active.id)?
+            assert call_probe(probe_session().bearer(token)).status == 401
+
+            let expiring_raw = backend.security.generate_token()
+            let expiring = create_session(user_id, backend.security.hash_token(expiring_raw)?, .None)?
+            let _ = sql.exec("""
+                UPDATE thread.sessions SET created_at = statement_timestamp() - interval '2 hours',
+                    last_seen_at = statement_timestamp() - interval '2 hours', expires_at = statement_timestamp() - interval '1 hour'
+                WHERE id = $1
+                """, [sql.text(expiring.id)])?
+            assert call_probe(cookie_probe(std.enc.base64_str(expiring_raw, .UrlNoPad))).status == 401
+
+            let deleted_raw = backend.security.generate_token()
+            let _ = create_session(user_id, backend.security.hash_token(deleted_raw)?, .None)?
+            let _ = sql.exec("DELETE FROM thread.users WHERE id = $1", [sql.text(user_id)])?
+            assert call_probe(cookie_probe(std.enc.base64_str(deleted_raw, .UrlNoPad))).status == 401
+        }
+    }
+}

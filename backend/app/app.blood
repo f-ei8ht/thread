@@ -52,6 +52,18 @@ pub fn run()
             backend.observability.event(level, .Info, "database.migrated", "Applied $applied migration(s)")
             return
         }
+        let login_config = backend.config.login() catch {
+            std.Malformed { .. } => {
+                backend.observability.event(level, .Error, "config.invalid", "Check AUTH_BROWSER_ORIGIN and AUTH_LOCAL_HTTP; AUTH_TRUST_PROXY must be unset or false")
+                fail std.Malformed { at: 0 }
+            }
+        }
+        let dummy_hash = backend.auth.make_dummy_password_hash() catch {
+            err => {
+                backend.observability.event(level, .Error, "security.startup_failed", "Could not prepare login password verifier")
+                fail err
+            },
+        }
         let start = std.perf.now_ns()
         let ok = backend.database.available()
         backend.observability.database_probe(level, ok, (std.perf.now_ns() - start) / 1000000)
@@ -62,7 +74,8 @@ pub fn run()
         provide {
             backend.server.Api.Live,
             backend.server.Api.Http.App,
-            backend.auth.RegistrationRoutes,
+            backend.auth.AuthRoutes(move login_config, move dummy_hash),
+            backend.users.UserRoutes,
             backend.server.DatabaseReadiness(level),
             backend.server.HttpPolicy(move cors),
             backend.server.RequestLog(level),

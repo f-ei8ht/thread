@@ -1,0 +1,31 @@
+namespace backend.config
+
+pub struct LoginConfig {
+    pub browser_origin: Option<str> = .None,
+    pub secure_cookie: bool = true,
+}
+
+pub fn login() -> LoginConfig needs { std.sys.Env } fails { std.Malformed } {
+    let local = login_flag("AUTH_LOCAL_HTTP")?
+    if login_flag("AUTH_TRUST_PROXY")? { fail std.Malformed { at: 0 } }
+    let origin = std.sys.Env.var("AUTH_BROWSER_ORIGIN")
+    if origin is .Some(value) {
+        let parsed = parse_origin(value)?
+        if local {
+            if parsed.scheme is .Https { fail std.Malformed { at: 0 } }
+            if parsed.host != "localhost" && parsed.host != "127.0.0.1" { fail std.Malformed { at: 0 } }
+        } else {
+            if parsed.scheme is .Http { fail std.Malformed { at: 0 } }
+        }
+    } else {
+        if local { fail std.Malformed { at: 0 } }
+    }
+    LoginConfig { browser_origin: origin, secure_cookie: !local }
+}
+
+priv fn login_flag(name: str) -> bool needs { std.sys.Env } fails { std.Malformed } {
+    let value = std.sys.Env.var(name) ?? "false"
+    if value == "true" { return true }
+    if value == "false" { return false }
+    fail std.Malformed { at: 0 }
+}

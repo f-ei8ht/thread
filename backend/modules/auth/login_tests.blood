@@ -1,0 +1,38 @@
+namespace backend.auth
+
+test "login refuses verification when the shared password permit is occupied" {
+    provide { backend.security.Sodium } {
+        let slots = std.sync.Semaphore.new(1)
+        assert slots.try_acquire_one()
+        assert (try verify_login_password("fixture", .None, "", slots)) is .Err(.Busy)
+        slots.release(1)
+        assert slots.available_permits() == 1
+        assert (try verify_login_password("fixture", .None, "not a hash", slots)) is .Err(.Internal)
+        assert slots.available_permits() == 1
+    }
+}
+
+test "dummy verification uses a valid current hash but never authorizes an unknown account" {
+    provide { backend.security.Sodium } {
+        backend.security.initialize()?
+        let password = "dummy password fixture"
+        let hash = backend.security.hash_password(password)?
+        assert !backend.security.password_needs_rehash(hash)?
+        let slots = std.sync.Semaphore.new(1)
+        assert !verify_login_password(password, .None, hash, slots)?
+        let generated = make_dummy_password_hash()?
+        assert !backend.security.password_needs_rehash(generated)?
+        assert generated != hash && generated != make_dummy_password_hash()?
+    }
+}
+
+test "login limiter bounds distinct keys without evicting active buckets and resets on the next window" {
+    let state = LoginWindow {}
+    for n in 0..LOGIN_BUCKETS {
+        assert allow_login(mut state, "key-$n", 0, 1)
+    }
+    assert !allow_login(mut state, "overflow", WINDOW_NS - 1, 1)
+    assert !allow_login(mut state, "key-0", WINDOW_NS - 1, 1)
+    assert allow_login(mut state, "overflow", WINDOW_NS, 1)
+    assert allow_login(mut state, "key-0", WINDOW_NS, 1)
+}
