@@ -1,0 +1,32 @@
+namespace backend.auth
+
+priv fn repeat_fixture(unit: str, count: u64) -> str {
+    let value = ""
+    for _ in 0..count { value.push(unit) }
+    value
+}
+
+test "registration validates normalized email and Unicode character boundaries" {
+    assert valid_email("user+alias@example.test")
+    for email in ["é@example.test", "user@example", "a..b@example.test", "person@bad-.test", "user@hi..test"] {
+        assert !valid_email(email)
+    }
+    assert !valid_password(repeat_fixture("🔒", 14))
+    assert valid_password(repeat_fixture("🔒", 15))
+    assert valid_password(repeat_fixture("x", 64))
+    assert valid_password(repeat_fixture("🔒", 128))
+    assert !valid_password(repeat_fixture("x", 129))
+    assert valid_display_name(repeat_fixture("é", 80))
+    assert !valid_display_name(repeat_fixture("é", 81))
+    assert !valid_display_name("first\tsecond")
+}
+
+test "registration refuses hashing immediately when the hashing slot is full" {
+    provide { backend.security.Sodium } {
+        let slots = std.sync.Semaphore.new(1)
+        assert slots.try_acquire_one()
+        assert (try hash_for_registration("synthetic long password", slots)) is .Err(.Busy)
+        slots.release(1)
+        assert slots.available_permits() == 1
+    }
+}

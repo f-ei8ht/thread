@@ -1,0 +1,30 @@
+namespace backend.security
+
+priv const HASH_BYTES: u64 = 128
+priv const HASH_OPS: u64 = 2
+priv const HASH_MEMORY: u64 = 64 * 1024 * 1024
+
+pub shareable extern service Sodium {
+    priv fn init() -> i32 = "sodium_init"
+    priv fn strbytes() -> std.ffi.CSize = "crypto_pwhash_strbytes"
+    priv fn argon2id13() -> i32 = "crypto_pwhash_alg_argon2id13"
+    priv fn hash_password(@ptr mut out: [u8], @ptr input: [u8], len: u64, ops: u64, memory: std.ffi.CSize, alg: i32) -> i32 = "crypto_pwhash_str_alg"
+    priv fn verify_password(@ptr hash: [u8], @ptr input: [u8], len: u64) -> i32 = "crypto_pwhash_str_verify"
+    priv fn needs_rehash(@ptr hash: [u8], ops: u64, memory: std.ffi.CSize) -> i32 = "crypto_pwhash_str_needs_rehash"
+    priv fn random(@ptr mut out: [u8], size: std.ffi.CSize) = "randombytes_buf"
+    priv fn sha256(@ptr mut out: [u8], @ptr input: [u8], size: u64) -> i32 = "crypto_hash_sha256"
+    priv fn wipe(@ptr mut out: [u8], size: std.ffi.CSize) = "sodium_memzero"
+}
+
+@derive(Copy)
+pub enum CryptoError {
+    Unavailable,
+    Invalid,
+}
+
+pub fn initialize() needs { Sodium } fails { CryptoError } {
+    let status = Sodium.init()
+    if (status != 0 && status != 1) || Sodium.strbytes().to_u64() != HASH_BYTES {
+        fail .Unavailable
+    }
+}

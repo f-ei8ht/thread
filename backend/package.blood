@@ -5,6 +5,14 @@ Package {
     entry: "backend.main"
     toolchain: "0.0.25"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    ffi: Ffi {
+        symbols: [
+            "sodium_init", "crypto_pwhash_strbytes", "crypto_pwhash_alg_argon2id13",
+            "crypto_pwhash_str_alg", "crypto_pwhash_str_verify", "crypto_pwhash_str_needs_rehash",
+            "randombytes_buf", "crypto_hash_sha256", "sodium_memzero"
+        ]
+        common: Link { libs: ["sodium"] }
+    }
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }

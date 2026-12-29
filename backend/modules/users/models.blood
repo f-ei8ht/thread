@@ -1,12 +1,12 @@
 namespace backend.users
 
 @derive(sql.Row)
-priv struct User {
-    priv id: str,
-    priv email: str,
-    priv display_name: str,
-    priv email_verified_at: Option<str>,
-    priv created_at: str,
+pub struct User {
+    pub id: str,
+    pub email: str,
+    pub display_name: str,
+    pub email_verified_at: Option<str>,
+    pub created_at: str,
     priv updated_at: str,
 }
 

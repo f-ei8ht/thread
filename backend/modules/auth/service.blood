@@ -1,0 +1,34 @@
+namespace backend.auth
+
+@derive(Copy)
+priv enum RegisterError {
+    InvalidInput,
+    Duplicate,
+    Busy,
+    Unavailable,
+    Internal,
+}
+
+priv fn register(email: str, password: str, display_name: str, slots: std.sync.Semaphore) -> backend.users.User needs { sql.Db, backend.security.Sodium } fails { RegisterError } {
+    let normalized = backend.users.normalize_email(email)
+    let name = display_name.trim()
+    if !valid_email(normalized) || !valid_password(password) || !valid_display_name(name) { fail .InvalidInput }
+
+    let hashed = hash_for_registration(password, slots)?
+    backend.users.create(normalized, hashed, name) catch {
+        sql.Error.UniqueViolation => fail RegisterError.Duplicate,
+        sql.Error.Connection => fail RegisterError.Unavailable,
+        sql.Error.Busy => fail RegisterError.Unavailable,
+        sql.Error.Timeout => fail RegisterError.Unavailable,
+        _ => fail RegisterError.Internal,
+    }
+}
+
+priv fn hash_for_registration(password: str, slots: std.sync.Semaphore) -> str needs { backend.security.Sodium } fails { RegisterError } {
+    if !slots.try_acquire_one() { fail .Busy }
+    defer slots.release(1)
+    backend.security.hash_password(password) catch {
+        backend.security.CryptoError.Unavailable => fail RegisterError.Unavailable,
+        backend.security.CryptoError.Invalid => fail RegisterError.Internal,
+    }
+}

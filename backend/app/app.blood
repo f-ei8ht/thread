@@ -1,8 +1,8 @@
 namespace backend.app
 
 pub fn run()
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals, std.sys.Stdio, std.sys.Env }
-    fails { std.sys.IoError, http.RouteConflict, std.Malformed, sql.Error } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals, std.sys.Stdio, std.sys.Env, backend.security.Sodium }
+    fails { std.sys.IoError, http.RouteConflict, std.Malformed, sql.Error, backend.security.CryptoError } {
     let level = backend.observability.Level.parse(std.sys.Env.var("LOG_LEVEL") ?? "info") catch {
         std.Malformed { .. } => {
             backend.observability.event(.Info, .Error, "config.invalid", "LOG_LEVEL must be debug, info, warn, or error")
@@ -33,6 +33,14 @@ pub fn run()
         fail std.Malformed { at: 0 }
     }
     backend.observability.event(level, .Debug, "config.loaded", "Configuration validated")
+    if command.is_none() {
+        backend.security.initialize() catch {
+            err => {
+                backend.observability.event(level, .Error, "security.startup_failed", "Could not initialize libsodium")
+                fail err
+            },
+        }
+    }
     provide { sql.pg.Open(db) } {
         if command is .Some(_) {
             let applied = backend.database.migrate(backend.migrations.versions()) catch {
@@ -54,6 +62,7 @@ pub fn run()
         provide {
             backend.server.Api.Live,
             backend.server.Api.Http.App,
+            backend.auth.RegistrationRoutes,
             backend.server.DatabaseReadiness(level),
             backend.server.HttpPolicy(move cors),
             backend.server.RequestLog(level),

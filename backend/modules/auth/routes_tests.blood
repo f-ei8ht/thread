@@ -1,0 +1,113 @@
+namespace backend.auth
+
+priv layer RejectDb(error: sql.Error): sql.Db {
+    fn dialect() -> sql.Dialect { .Postgres }
+    fn run(_tx: sql.TxScope, _kind: sql.BatchKind, _s: str, _params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } { fail error }
+    fn exec_script(_s: str) fails { sql.Error } { fail error }
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } { fail error }
+    fn commit(_tx_id: u64) fails { sql.Error } { fail error }
+    fn rollback(_tx_id: u64) fails { sql.Error } { fail error }
+}
+
+priv fn register_request(body: str) -> http.TestReq {
+    http.TestReq.post(REGISTER_PATH).body_json(body)
+}
+
+test "registration rejects invalid input without disclosing request values" {
+    provide {
+        backend.security.Sodium, std.sys.Clock.Fixed, RejectDb(.Internal),
+        backend.server.Api.Live, backend.server.Api.Http.App, RegistrationRoutes,
+        backend.server.HttpPolicy(http.CorsConfig {}),
+    } {
+        for body in [
+            "{",
+            r#"{"email":17,"password":"private-fixture-password","display_name":"Fixture"}"#,
+            r#"{"email":"person@example.test","password":"private-fixture-password"}"#,
+            r#"{"email":"person@-host.test","password":"private-fixture-password","display_name":"Fixture"}"#,
+            r#"{"email":"person@example.test","password":"too-short","display_name":"Fixture"}"#,
+            r#"{"email":"person@example.test","password":"private-fixture-password","display_name":"  "}"#,
+        ] {
+            let response = http.call_req(register_request(body), backend.server.http_limits())
+            assert response.status == 422
+            assert response.content_type() == .Some("application/problem+json")
+            assert !response.body_text()?.contains("private-fixture-password")
+        }
+        let wrong = http.call_req(http.TestReq.get(REGISTER_PATH), backend.server.http_limits())
+        assert wrong.status == 405 && wrong.header("Allow") == .Some("POST")
+    }
+}
+
+test "registration rate limit bounds work and sends Retry-After" {
+    provide {
+        backend.security.Sodium, std.sys.Clock.Fixed, RejectDb(.Internal),
+        backend.server.Api.Live, backend.server.Api.Http.App, RegistrationRoutes,
+    } {
+        for _ in 0..WINDOW_ATTEMPTS {
+            assert http.call_req(register_request("{"), backend.server.http_limits()).status == 422
+        }
+        let response = http.call_req(register_request("{"), backend.server.http_limits())
+        assert response.status == 429
+        assert response.header("Retry-After") == .Some("60")
+        assert response.content_type() == .Some("application/problem+json")
+    }
+    let window = RegistrationWindow { count: WINDOW_ATTEMPTS }
+    let denied = allow_registration(mut window, WINDOW_NS - 1)
+    let allowed = allow_registration(mut window, WINDOW_NS)
+    assert !denied && allowed
+}
+
+priv fn database_error_response(error: sql.Error) -> http.TestRes needs { backend.security.Sodium, std.sys.Clock } {
+    provide { RejectDb(error), backend.server.Api.Live, backend.server.Api.Http.App, RegistrationRoutes } {
+        let body = r#"{"email":"person@example.test","password":"private-fixture-password","display_name":"Fixture"}"#
+        http.call_req(register_request(body), backend.server.http_limits())
+    }
+}
+
+test "registration maps database failures to generic problems" {
+    provide { backend.security.Sodium, std.sys.Clock.Fixed } {
+        backend.security.initialize()?
+        let unavailable = database_error_response(.Connection)
+        assert unavailable.status == 503
+        assert unavailable.content_type() == .Some("application/problem+json")
+        let failed = database_error_response(.Internal)
+        assert failed.status == 500
+        assert failed.content_type() == .Some("application/problem+json")
+        assert !unavailable.body_text()?.contains("private-fixture-password")
+        assert !failed.body_text()?.contains("private-fixture-password")
+    }
+}
+
+@tag("postgres")
+test "registration stores only a password hash and issues no session" {
+    provide {
+        backend.security.Sodium,
+        std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+    } {
+        backend.security.initialize()?
+        provide { sql.pg.Open(backend.config.database()?), backend.server.Api.Live, backend.server.Api.Http.App, RegistrationRoutes } {
+            let key = std.Uuid.v4()?.text()
+            let request: RegistrationInput = RegistrationInput {
+                email: " $key@EXAMPLE.TEST ", password: "a synthetic long password", display_name: " Fixture ",
+            }
+            let body = std.json.encode(request)
+            let response = http.call_req(register_request(body), backend.server.http_limits())
+            assert response.status == 201
+            assert response.header("Cache-Control") == .Some("no-store")
+            assert !response.has_header("Set-Cookie")
+            let record = response.json<RegisteredAccount>()?
+            assert record.email == "$key@example.test"
+            assert record.display_name == "Fixture" && !record.email_verified
+            assert record.created_at.contains("T") && record.created_at.ends_with("Z")
+            let result = response.body_text()?
+            assert !result.contains("password") && !result.contains("token")
+            let stored = sql.scalar<bool>("SELECT left(password_hash, 10) = $1 AND length(password_hash) > 60 FROM thread.users WHERE id = $2",
+                [sql.text(r"$argon2id$"), sql.text(record.id)])?
+            assert stored
+            assert sql.scalar<i64>("SELECT count(*) FROM thread.sessions WHERE user_id = $1", [sql.text(record.id)])? == 0
+            let duplicate = http.call_req(register_request(body), backend.server.http_limits())
+            assert duplicate.status == 409
+            assert duplicate.content_type() == .Some("application/problem+json")
+        }
+    }
+}

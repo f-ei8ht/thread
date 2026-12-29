@@ -1,0 +1,50 @@
+namespace backend.auth
+
+priv fn within_chars(value: str, min: u64, max: u64) -> bool {
+    if value.len() > max * 4 { return false }
+    let count: u64 = 0
+    for _ in value.chars() { count += 1 }
+    count >= min && count <= max
+}
+
+priv fn valid_password(password: str) -> bool {
+    within_chars(password, 15, 128)
+}
+
+priv fn valid_display_name(name: str) -> bool {
+    if !within_chars(name, 1, 80) { return false }
+    for c in name.chars() {
+        if c < 32 || (c >= 127 && c <= 159) { return false }
+    }
+    true
+}
+
+priv fn ascii_alnum(c: u8) -> bool {
+    ('a' <= c && c <= 'z') || ('0' <= c && c <= '9')
+}
+
+priv fn valid_email(email: str) -> bool {
+    if email.len() > 254 { return false }
+    let parts = email.split("@")
+    if parts.len() != 2 { return false }
+    let local = parts[0]
+    if local.is_empty() || local.len() > 64 || local.starts_with(".") || local.ends_with(".") || local.contains("..") {
+        return false
+    }
+    for i in 0..local.len() {
+        let c = local.byte(i)
+        if c >= 128 || (!ascii_alnum(c) && !r".!#$%&'*+-/=?^_`{|}~".contains(local[i..i + 1])) {
+            return false
+        }
+    }
+    let labels = parts[1].split(".")
+    if labels.len() < 2 { return false }
+    for label in labels {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+        for i in 0..label.len() {
+            let c = label.byte(i)
+            if !ascii_alnum(c) && c != '-' { return false }
+        }
+    }
+    true
+}

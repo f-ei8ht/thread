@@ -1,0 +1,14 @@
+namespace backend.security
+
+test "libsodium creates 32-byte tokens and hashes using SHA-256" {
+    provide { Sodium } {
+        initialize()?
+        let first = generate_token()
+        let second = generate_token()
+        let differ = !std.bytes.eq(first, second)
+        let nonzero = !std.bytes.eq(first, [0u8; 32])
+        assert differ && nonzero
+        let digest = hash_token([0u8; 32])?
+        assert std.enc.hex_str(digest) == "66687aadf862bd776c8fc18b8e9f8e20089714856ee233b3902a591d0d5f2925"
+    }
+}

@@ -2,6 +2,8 @@ namespace backend
 
 pub fn main()
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals, std.sys.Stdio, std.sys.Env }
-    fails { std.sys.IoError, http.RouteConflict, std.Malformed, sql.Error } {
-    backend.app.run()?
+    fails { std.sys.IoError, http.RouteConflict, std.Malformed, sql.Error, backend.security.CryptoError } {
+    provide { backend.security.Sodium } {
+        backend.app.run()?
+    }
 }

@@ -1,0 +1,83 @@
+namespace backend.auth
+
+priv const REGISTER_PATH: str = "/api/v1/auth/register"
+priv const WINDOW_NS: u64 = 60000000000
+priv const WINDOW_ATTEMPTS: u64 = 10
+
+@derive(std.Json)
+priv struct RegistrationInput {
+    priv email: str,
+    priv password: str,
+    priv display_name: str,
+}
+
+@derive(std.Json)
+priv struct RegisteredAccount {
+    priv id: str,
+    priv email: str,
+    priv display_name: str,
+    priv email_verified: bool,
+    priv created_at: str,
+}
+
+@derive(Copy)
+priv struct RegistrationWindow {
+    priv index: u64 = 0,
+    priv count: u64 = 0,
+}
+
+priv fn allow_registration(mut window: RegistrationWindow, now: u64) -> bool {
+    let index = now / WINDOW_NS
+    if index != window.index {
+        window.index = index
+        window.count = 0
+    }
+    if window.count >= WINDOW_ATTEMPTS { return false }
+    window.count += 1
+    true
+}
+
+pub layer RegistrationRoutes: http.App needs { http.App, sql.Db, std.sys.Clock, backend.security.Sodium } {
+    let window: std.sync.Mutex<RegistrationWindow> = std.sync.Mutex.new(RegistrationWindow {})
+    let slots: std.sync.Semaphore = std.sync.Semaphore.new(1)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+        b.add(.Post, REGISTER_PATH, 0xfffffff0)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.match_status != 200 || req.method() != .Post || (req.route_pattern() ?? "") != REGISTER_PATH {
+            return http.App.handle(mut req)
+        }
+        let allowed = window.with { mut state => allow_registration(mut state, std.sys.Clock.now()) }
+        let response = if allowed { handle_registration(req, slots) } else { throttled("60") }
+        response.with_header("Cache-Control", "no-store")
+    }
+}
+
+priv fn throttled(retry_after: str) -> http.Response {
+    http.Response.status_problem(429).with_header("Retry-After", retry_after)
+}
+
+priv fn handle_registration(req: http.Request, slots: std.sync.Semaphore) -> http.Response needs { sql.Db, backend.security.Sodium } {
+    let media_type = req.header("Content-Type") ?? ""
+    let base = media_type.split(";").get_cloned(0) ?? ""
+    if std.text.ascii_lower_str(base.trim()) != "application/json" { return http.Response.status_problem(422) }
+    let text = std.text.from_utf8_slice(req.body_bytes()) catch { std.Malformed { .. } => return http.Response.status_problem(422) }
+    let input = std.json.decode<RegistrationInput>(text) catch { std.json.Bad { .. } => return http.Response.status_problem(422) }
+    let user = register(input.email, input.password, input.display_name, slots) catch {
+        RegisterError.InvalidInput => return http.Response.status_problem(422),
+        RegisterError.Duplicate => return http.Response.status_problem(409),
+        RegisterError.Busy => return throttled("1"),
+        RegisterError.Unavailable => return http.Response.status_problem(503),
+        RegisterError.Internal => return http.Response.status_problem(500),
+    }
+    http.Response.json(201, RegisteredAccount {
+        id: user.id,
+        email: user.email,
+        display_name: user.display_name,
+        email_verified: user.email_verified_at.is_some(),
+        created_at: user.created_at,
+    })
+}

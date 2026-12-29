@@ -1,3 +1,5 @@
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 import json
 import os
 import signal
@@ -7,6 +9,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import uuid
 
 port = os.environ.get("PORT", "8080")
 base = f"http://127.0.0.1:{port}"
@@ -20,6 +23,18 @@ def request(path, data=None, headers=None):
         response = error
     with response:
         return response.status, response.headers, response.read()
+
+
+def register(email):
+    return request(
+        "/api/v1/auth/register",
+        json.dumps({
+            "email": email,
+            "password": "smoke-private-password-fixture",
+            "display_name": " Smoke Account ",
+        }).encode(),
+        {"Content-Type": "application/json"},
+    )
 
 
 with tempfile.TemporaryFile(mode="w+") as log:
@@ -55,11 +70,33 @@ with tempfile.TemporaryFile(mode="w+") as log:
         assert request_id
         assert request("/api/v1/validate", b"x" * 65537)[0] == 413
 
+        email = f"{uuid.uuid4()}@example.test"
+        status, headers, body = register(f" {email.upper()} ")
+        assert status == 201 and headers.get_content_type() == "application/json"
+        assert headers["Cache-Control"] == "no-store" and headers["Set-Cookie"] is None
+        account = json.loads(body)
+        assert set(account) == {"id", "email", "display_name", "email_verified", "created_at"}
+        assert account["email"] == email and account["display_name"] == "Smoke Account"
+        assert account["email_verified"] is False
+        assert uuid.UUID(account["id"]).version == 4
+        assert account["created_at"].endswith("Z")
+        datetime.fromisoformat(account["created_at"])
+        status, headers, _ = register(email)
+        assert status == 409 and headers.get_content_type() == "application/problem+json"
+
+        competing_email = f"{uuid.uuid4()}@example.test"
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            attempts = list(pool.map(register, [competing_email, competing_email.upper()]))
+        codes = sorted(response[0] for response in attempts)
+        assert codes in ([201, 409], [201, 429])
+        if codes == [201, 429]:
+            assert register(competing_email)[0] == 409
+
         server.send_signal(signal.SIGTERM)
         assert server.wait(timeout=10) == 0
         log.seek(0)
         text = log.read()
-        assert "smoke-private-" not in text
+        assert "smoke-private-" not in text and "$argon2id$" not in text
         events = [json.loads(line) for line in text.splitlines()]
         assert any(event["event"] == "database.probe" and event["ok"] for event in events)
         assert any(event["event"] == "http.request" and event["request_id"] == request_id
