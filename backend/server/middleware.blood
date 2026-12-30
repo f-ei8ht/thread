@@ -19,6 +19,9 @@ pub layer HttpPolicy(move cors: http.CorsConfig): http.App needs { http.App } {
         let sensitive = backend.auth.is_login_path(req.path()) || backend.auth.is_login_path(pattern)
             || backend.users.is_current_user_path(req.path()) || backend.users.is_current_user_path(pattern)
             || backend.auth.is_session_management_path(req.path()) || backend.auth.is_session_management_path(pattern)
+            || backend.auth.is_password_change_path(req.path()) || backend.auth.is_password_change_path(pattern)
+            || backend.workspaces.is_workspace_path(req.path()) || backend.workspaces.is_workspace_path(pattern)
+            || backend.boards.is_board_path(req.path()) || backend.boards.is_board_path(pattern)
         let cors_path = !sensitive && req.path().len >= 8 && std.bytes.eq(req.path()[..8], "/api/v1/")
         let miss = http.unmatched_response(req)
         if cors_path && !cors.allow_origins.is_empty() && req.header("Access-Control-Request-Method").is_some() {

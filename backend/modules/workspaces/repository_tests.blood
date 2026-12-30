@@ -1,0 +1,23 @@
+namespace backend.workspaces
+
+test "workspace grant policy never grants ownership through an invitation" {
+    assert grantable("admin") && grantable("member") && !grantable("owner")
+    assert can_grant("owner", "admin") && can_grant("owner", "member") && !can_grant("owner", "owner")
+    assert can_grant("admin", "member") && !can_grant("admin", "admin")
+    assert !can_grant("member", "member") && !can_grant("", "member")
+}
+
+@tag("postgres")
+test "workspace creation rolls back if its owner membership cannot be inserted" {
+    provide {
+        std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+    } {
+        provide { sql.pg.Open(backend.config.database()?) } {
+            let absent = std.Uuid.v4()?.text()
+            let name = "rollback-$absent"
+            assert (try create_workspace(absent, name, .None)).is_err()
+            assert sql.scalar<i64>("SELECT count(*) FROM thread.workspaces WHERE name = $1", [sql.text(name)])? == 0
+        }
+    }
+}

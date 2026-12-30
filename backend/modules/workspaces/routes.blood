@@ -1,0 +1,244 @@
+namespace backend.workspaces
+
+priv const ROOT: str = "/api/v1/workspaces"
+priv const DETAIL: str = "/api/v1/workspaces/{id}"
+priv const MEMBERS: str = "/api/v1/workspaces/{id}/members"
+priv const MEMBER: str = "/api/v1/workspaces/{id}/members/{user_id}"
+priv const LEAVE: str = "/api/v1/workspaces/{id}/leave"
+priv const TRANSFER: str = "/api/v1/workspaces/{id}/transfer-ownership"
+priv const OUTBOX: str = "/api/v1/workspaces/{id}/invitations"
+priv const REVOKE: str = "/api/v1/workspaces/{id}/invitations/{invitation_id}"
+priv const INBOX: str = "/api/v1/users/me/invitations"
+priv const ACCEPT: str = "/api/v1/invitations/{id}/accept"
+priv const DECLINE: str = "/api/v1/invitations/{id}/decline"
+priv const FIRST_ROUTE: u32 = 0xffffffe0
+priv const LAST_ROUTE: u32 = 0xffffffef
+
+priv struct WorkspaceInput {
+    priv name: Option<str>,
+    priv description: Option<str>,
+    priv set_description: bool,
+}
+priv struct MembershipInput {
+    priv user_id: str,
+    priv role: str,
+}
+priv struct InviteInput {
+    priv email: str,
+    priv role: str,
+}
+priv struct MemberList {
+    priv offset: u64 = 0,
+    priv eligible_board: Option<str> = .None,
+}
+priv enum Action {
+    Update(WorkspaceInput), Delete, Members(MemberList), SetRole(MembershipInput), Remove(str), Leave, Transfer(str),
+    Invitations(u64), Invite(InviteInput), Revoke(str),
+}
+
+pub fn is_workspace_path(path: [u8]) -> bool {
+    std.bytes.eq(path, ROOT) || std.bytes.eq(path, INBOX)
+        || (path.len >= 19 && std.bytes.eq(path[..19], "/api/v1/workspaces/"))
+        || (path.len >= 20 && std.bytes.eq(path[..20], "/api/v1/invitations/"))
+}
+
+pub layer WorkspaceRoutes(move origin: Option<str>): http.App needs { http.App, sql.Db, std.sys.Clock, backend.security.Sodium } {
+    let attempts: std.sync.Mutex<backend.auth.LoginWindow> = std.sync.Mutex.new(backend.auth.account_window())
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+        b.add(.Get, ROOT, FIRST_ROUTE)?
+        b.add(.Post, ROOT, 0xffffffeb)?
+        b.add(.Get, DETAIL, 0xffffffe1)?
+        b.add(.Patch, DETAIL, 0xffffffec)?
+        b.add(.Delete, DETAIL, 0xffffffed)?
+        b.add(.Get, MEMBERS, 0xffffffe2)?
+        b.add(.Patch, MEMBER, 0xffffffe3)?
+        b.add(.Delete, MEMBER, 0xffffffee)?
+        b.add(.Post, LEAVE, 0xffffffe4)?
+        b.add(.Post, TRANSFER, 0xffffffe5)?
+        b.add(.Get, OUTBOX, 0xffffffe6)?
+        b.add(.Post, OUTBOX, 0xffffffef)?
+        b.add(.Delete, REVOKE, 0xffffffe7)?
+        b.add(.Get, INBOX, 0xffffffe8)?
+        b.add(.Post, ACCEPT, 0xffffffe9)?
+        b.add(.Post, DECLINE, 0xffffffea)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.match_status != 200 || req.route_id() < FIRST_ROUTE || req.route_id() > LAST_ROUTE { return http.App.handle(mut req) }
+        provide { WorkspaceHandler(attempts) } {
+            if req.method() == .Get || req.method() == .Head { return backend.auth.with_session(req) }
+            backend.auth.with_mutating_session(req, origin)
+        }
+    }
+}
+
+priv layer WorkspaceHandler(attempts: std.sync.Mutex<backend.auth.LoginWindow>): backend.auth.ProtectedHandler needs { sql.Db, std.sys.Clock } {
+    fn handle(req: http.Request, identity: backend.auth.SessionIdentity) -> http.Response {
+        let result = dispatch(req, identity.user_id, attempts) catch { err => return backend.auth.session_problem(backend.auth.session_database_error(err)) }
+        if result.status == 429 { return http.Response.status_problem(429).with_header("Retry-After", "60") }
+        if result.status >= 400 { return http.Response.status_problem(result.status) }
+        if result.status == 204 { return http.Response.empty(204) }
+        if result.status == 202 { return http.Response.text(202, r#"{"accepted":true}"#).with_content_type("application/json") }
+        http.Response.text(result.status, result.body.clone()).with_content_type("application/json")
+    }
+}
+
+priv fn dispatch(req: http.Request, actor: str, attempts: std.sync.Mutex<backend.auth.LoginWindow>) -> Outcome needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let read = req.method() == .Get || req.method() == .Head
+    let pattern = req.route_pattern() ?? ""
+    if pattern == MEMBERS {
+        let .Some(id) = uuid_parameter(req.param(0)) else { return status(404) }
+        let .Some(options) = member_list_options(req.query()) else { return status(422) }
+        return workspace_operation(id, actor, .Members(options))?
+    }
+    let .Some(offset) = page_offset(req.query()) else { return status(422) }
+    if pattern == ROOT {
+        if read { return workspace_list(actor, offset)? }
+        let .Some(input) = parse_workspace(req, true) else { return status(422) }
+        return create_workspace(actor, input.name ?? "", input.description)?
+    }
+    if pattern == INBOX { return inbox(actor, offset)? }
+    let .Some(id) = uuid_parameter(req.param(0)) else { return status(404) }
+    if pattern == ACCEPT || pattern == DECLINE { return respond(actor, id, pattern == ACCEPT)? }
+    if pattern == DETAIL && read { return workspace(actor, id, 200)? }
+    if role_of(id, actor)?.is_none() { return status(404) }
+    let action: Action = match pattern {
+        p if p == DETAIL => {
+            if req.method() == .Delete { .Delete }
+            else {
+                let .Some(input) = parse_workspace(req, false) else { return status(422) }
+                .Update(input)
+            }
+        },
+        p if p == MEMBER => {
+            let .Some(target) = uuid_parameter(req.param(1)) else { return status(404) }
+            if req.method() == .Delete { .Remove(target) }
+            else {
+                let .Some(role) = one_field(req, "role") else { return status(422) }
+                if !grantable(role) { return status(422) }
+                .SetRole(MembershipInput { user_id: target, role })
+            }
+        },
+        p if p == LEAVE => .Leave,
+        p if p == TRANSFER => {
+            let .Some(target) = uuid_parameter(one_field(req, "user_id")) else { return status(422) }
+            .Transfer(target)
+        },
+        p if p == OUTBOX => {
+            if read { .Invitations(offset) }
+            else {
+                let .Some(input) = parse_invite(req) else { return status(422) }
+                let role = role_of(id, actor)? ?? ""
+                if role.is_empty() { return status(404) }
+                if !can_grant(role, input.role) { return status(403) }
+                let now = std.sys.Clock.now()
+                let allowed = attempts.with { mut state => backend.auth.allow_login(mut state, actor, now, 10) }
+                if !allowed { return status(429) }
+                .Invite(input)
+            }
+        },
+        p if p == REVOKE => {
+            let .Some(target) = uuid_parameter(req.param(1)) else { return status(404) }
+            .Revoke(target)
+        },
+        _ => return status(404),
+    }
+    workspace_operation(id, actor, action)?
+}
+
+pub fn read_json(req: http.Request) -> Option<std.json.Doc> {
+    if !backend.auth.has_json_body(req) { return .None }
+    let doc = std.json.Doc.parse_bytes(req.body_bytes()) catch { std.json.Bad { .. } => return .None }
+    if !doc.root().is_object() { return .None }
+    .Some(doc)
+}
+
+priv fn one_field(req: http.Request, key: str) -> Option<str> {
+    let .Some(doc) = read_json(req) else { return .None }
+    let root = doc.root()
+    if root.len() != 1 { return .None }
+    let .Some(field) = root.get(key) else { return .None }
+    field.as_str()
+}
+
+priv fn parse_workspace(req: http.Request, create: bool) -> Option<WorkspaceInput> {
+    let .Some(doc) = read_json(req) else { return .None }
+    let root = doc.root()
+    let name: Option<str> = .None
+    let description: Option<str> = .None
+    let fields: u64 = 0
+    if root.get("name") is .Some(node) {
+        let .Some(value) = node.as_str() else { return .None }
+        let trimmed = value.trim()
+        if !backend.auth.valid_display_name(trimmed) { return .None }
+        name = .Some(trimmed)
+        fields += 1
+    } else if create { return .None }
+    let set_description = root.get("description").is_some()
+    if root.get("description") is .Some(node) {
+        fields += 1
+        if !node.is_null() {
+            let .Some(value) = node.as_str() else { return .None }
+            let trimmed = value.trim()
+            let count: u64 = 0
+            for c in trimmed.chars() {
+                if (c < 32 && c != 9 && c != 10 && c != 13) || (c >= 127 && c <= 159) { return .None }
+                count += 1
+            }
+            if count > 1000 { return .None }
+            if !trimmed.is_empty() { description = .Some(trimmed) }
+        }
+    }
+    if fields == 0 || fields != root.len() { return .None }
+    .Some(WorkspaceInput { name, description, set_description })
+}
+
+priv fn parse_invite(req: http.Request) -> Option<InviteInput> {
+    let .Some(doc) = read_json(req) else { return .None }
+    let root = doc.root()
+    if root.len() != 2 { return .None }
+    let .Some(role_node) = root.get("role") else { return .None }
+    let .Some(email_node) = root.get("email") else { return .None }
+    let .Some(role) = role_node.as_str() else { return .None }
+    let .Some(address) = email_node.as_str() else { return .None }
+    let email = backend.users.normalize_email(address)
+    if !grantable(role) || !backend.auth.valid_email(email) { return .None }
+    .Some(InviteInput { email, role })
+}
+
+priv fn grantable(role: str) -> bool { role == "admin" || role == "member" }
+
+pub fn uuid_parameter(value: Option<str>) -> Option<str> {
+    let .Some(text) = value else { return .None }
+    let id = std.Uuid.parse(text) catch { std.Malformed { .. } => return .None }
+    .Some(id.text())
+}
+
+priv fn member_list_options(query: [u8]) -> Option<MemberList> {
+    let options = MemberList {}
+    if query.len == 0 { return .Some(options) }
+    let text = std.text.from_utf8_slice(query) catch { std.Malformed { .. } => return .None }
+    let offset_seen = false
+    for item in text.split("&") {
+        if item.starts_with("eligible_board=") && options.eligible_board.is_none() {
+            let .Some(board) = uuid_parameter(.Some(item[15..].clone())) else { return .None }
+            options.eligible_board = .Some(board)
+        } else if item.starts_with("offset=") && !offset_seen {
+            let .Some(offset) = page_offset(item) else { return .None }
+            options.offset = offset
+            offset_seen = true
+        } else { return .None }
+    }
+    .Some(options)
+}
+
+priv fn page_offset(query: [u8]) -> Option<u64> {
+    if query.len == 0 { return .Some(0) }
+    let text = std.text.from_utf8_slice(query) catch { std.Malformed { .. } => return .None }
+    if !text.starts_with("offset=") { return .None }
+    let offset = std.num.parse_u64(text[7..]) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    if offset > 1000000 { return .None }
+    .Some(offset)
+}

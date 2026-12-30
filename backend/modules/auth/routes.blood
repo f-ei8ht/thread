@@ -42,18 +42,25 @@ pub layer AuthRoutes(move config: backend.config.LoginConfig, move dummy_hash: s
     let login: std.sync.Mutex<AdmissionWindow> = std.sync.Mutex.new(AdmissionWindow {})
     let slots: std.sync.Semaphore = std.sync.Semaphore.new(1)
     let accounts: std.sync.Mutex<LoginWindow> = std.sync.Mutex.new(LoginWindow {})
+    let password_changes: std.sync.Mutex<LoginWindow> = std.sync.Mutex.new(LoginWindow {})
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
         b.add(.Post, REGISTER_PATH, 0xfffffff0)?
         b.add(.Post, LOGIN_PATH, 0xfffffff1)?
         b.add(.Post, TOKEN_PATH, 0xfffffff2)?
+        b.add(.Post, CHANGE_PASSWORD_PATH, CHANGE_PASSWORD_ROUTE)?
         add_session_routes(mut b)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
         if req.match_status != 200 { return http.App.handle(mut req) }
         if is_session_route(req.route_id()) { return handle_session_route(req, config) }
+        if req.route_id() == CHANGE_PASSWORD_ROUTE {
+            provide { ChangePassword(config.secure_cookie, slots, password_changes) } {
+                return with_mutating_session(req, config.browser_origin)
+            }
+        }
         if req.method() != .Post { return http.App.handle(mut req) }
         let route = req.route_pattern() ?? ""
         if route == REGISTER_PATH {

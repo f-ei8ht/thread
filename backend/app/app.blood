@@ -71,11 +71,16 @@ pub fn run()
             backend.observability.event(level, .Error, "database.startup_failed", "PostgreSQL startup probe failed")
             fail sql.Error.Connection
         }
+        let browser_origin = login_config.browser_origin.clone()
+        let workspace_origin = browser_origin.clone()
+        let board_origin = browser_origin.clone()
         provide {
             backend.server.Api.Live,
             backend.server.Api.Http.App,
             backend.auth.AuthRoutes(move login_config, move dummy_hash),
-            backend.users.UserRoutes,
+            backend.users.UserRoutes(move browser_origin),
+            backend.workspaces.WorkspaceRoutes(move workspace_origin),
+            backend.boards.BoardRoutes(move board_origin),
             backend.server.DatabaseReadiness(level),
             backend.server.HttpPolicy(move cors),
             backend.server.RequestLog(level),

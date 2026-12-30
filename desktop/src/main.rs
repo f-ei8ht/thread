@@ -2,6 +2,10 @@
 
 mod app;
 mod auth;
+mod boards;
+mod controls;
+mod theme;
+mod workspaces;
 
 fn main() {
     match thread_desktop::config::Backend::from_env() {

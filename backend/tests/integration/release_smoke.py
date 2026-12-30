@@ -14,6 +14,9 @@ import urllib.error
 import urllib.request
 import uuid
 
+from board_smoke import exercise as exercise_boards
+from workspace_smoke import exercise as exercise_workspaces
+
 port = os.environ.get("PORT", "8080")
 base = f"http://127.0.0.1:{port}"
 password = "smoke-private-password-fixture"
@@ -258,6 +261,71 @@ with tempfile.TemporaryFile(mode="w+") as log:
         assert all(request(profile_path, headers=bearer(token))[0] == 401 for token in remaining)
         assert request(profile_path, headers=bearer(foreign["token"]))[0] == 200
 
+        def mutate(path, data, credentials, method="POST"):
+            return request(path, json.dumps(data).encode(),
+                           {"Content-Type": "application/json", **credentials}, method)
+
+        profile_email = f"{uuid.uuid4()}@example.test"
+        status, _, body = register(profile_email)
+        assert status == 201
+        profile_account = json.loads(body)
+        editor = issue_native(profile_email)["token"]
+        tokens.append(editor)
+        edit = {"display_name": "  Updated Smoke Account  "}
+        assert mutate(profile_path, edit, {}, "PATCH")[0] == 401
+        assert mutate(profile_path, edit, bearer(remaining[0]), "PATCH")[0] == 401
+        for invalid in ({"display_name": "  "}, {"display_name": "a" * 81}, {**edit, "id": foreign["user"]["id"]}, {**edit, "email_verified": True}):
+            assert mutate(profile_path, invalid, bearer(editor), "PATCH")[0] == 422
+        status, headers, body = mutate(profile_path, edit, bearer(editor), "PATCH")
+        expected_profile = {**profile_account, "display_name": "Updated Smoke Account"}
+        assert status == 200 and headers["Cache-Control"] == "no-store"
+        assert json.loads(body) == expected_profile
+        assert json.loads(request(profile_path, headers=bearer(editor))[2]) == expected_profile
+        assert json.loads(request(profile_path, headers=bearer(foreign["token"]))[2])["display_name"] == "Smoke Account"
+        assert query_db(f"SELECT display_name, updated_at > created_at FROM thread.users WHERE id = '{uuid.UUID(profile_account['id'])}'") == ["Updated Smoke Account|t"]
+
+        change_path = "/api/v1/auth/change-password"
+        replacement = "smoke-private-changed-password"
+        change = {"current_password": password, "new_password": replacement}
+        status, headers, body = login("login", profile_email, Origin=origin)
+        assert status == 200
+        change_cookie = headers["Set-Cookie"].split(";", 1)[0]
+        change_csrf = json.loads(body)["csrf_token"]
+        tokens.extend([change_cookie.split("=", 1)[1], change_csrf])
+        assert mutate(profile_path, edit, {"Cookie": change_cookie}, "PATCH")[0] == 403
+        assert mutate(change_path, change, {"Cookie": change_cookie})[0] == 403
+        assert mutate(change_path, change, {})[0] == 401
+        assert mutate(change_path, {**change, "current_password": "smoke-private-wrong"}, bearer(editor))[0] == 403
+        assert mutate(change_path, {**change, "new_password": "short"}, bearer(editor))[0] == 422
+        status, headers, body = mutate(change_path, change, {
+            "Cookie": change_cookie, "Origin": origin, "X-Thread-CSRF": change_csrf,
+        })
+        assert status == 204 and not body and headers["Cache-Control"] == "no-store"
+        assert "Max-Age=0" in headers["Set-Cookie"]
+        assert request(profile_path, headers={"Cookie": change_cookie})[0] == 401
+        assert request(profile_path, headers=bearer(editor))[0] == 401
+        assert request(profile_path, headers=bearer(foreign["token"]))[0] == 200
+        assert login("token", profile_email)[0] == 401
+        status, _, body = login("token", profile_email, replacement)
+        assert status == 200
+        new_token = json.loads(body)["token"]
+        tokens.append(new_token)
+        assert json.loads(request(profile_path, headers=bearer(new_token))[2]) == expected_profile
+        query_db(f"""
+            UPDATE thread.sessions SET created_at = now() - interval '2 hours',
+                expires_at = now() - interval '1 hour'
+            WHERE token_hash = decode('{token_digest(new_token)}', 'hex')
+        """)
+        assert mutate(profile_path, edit, bearer(new_token), "PATCH")[0] == 401
+        assert mutate(change_path, change, bearer(new_token))[0] == 401
+        for _ in range(5):
+            assert mutate(change_path, {**change, "new_password": "short"}, bearer(foreign["token"]))[0] == 422
+        status, headers, _ = mutate(change_path, change, bearer(foreign["token"]))
+        assert status == 429 and headers["Retry-After"] == "60"
+
+        accounts = exercise_workspaces(request, register, login, bearer, query_db, origin)
+        exercise_boards(request, login, query_db, origin, accounts)
+
         server.send_signal(signal.SIGTERM)
         assert server.wait(timeout=10) == 0
         log.seek(0)
@@ -270,7 +338,7 @@ with tempfile.TemporaryFile(mode="w+") as log:
                    and event["status"] == 422 and event["route"] == "/api/v1/validate" for event in events)
         profile_statuses = {event["status"] for event in events
                             if event["event"] == "http.request" and event["route"] == profile_path}
-        assert profile_statuses == {200, 400, 401}
+        assert profile_statuses == {200, 400, 401, 403, 422}
         assert events[-1]["event"] == "server.stopped"
         print("Release smoke passed")
     finally:

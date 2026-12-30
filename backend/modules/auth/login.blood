@@ -33,7 +33,8 @@ priv fn authenticate(email: str, password: str, dummy_hash: str, slots: std.sync
 
     let raw = backend.security.generate_token()
     let digest = backend.security.hash_token(raw) catch { error => fail login_crypto_error(error) }
-    let session = create_session(user.id, digest, agent) catch { error => fail login_database_error(error) }
+    let issued = issue_verified_session(user.id, user.password_hash, digest, agent) catch { error => fail login_database_error(error) }
+    let .Some(session) = issued else { fail .InvalidCredentials }
     IssuedSession {
         user: LoginUser { id: user.id, email: user.email, display_name: user.display_name },
         raw,

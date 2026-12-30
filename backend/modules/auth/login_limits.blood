@@ -9,12 +9,14 @@ priv struct LoginBucket {
     priv count: u64,
 }
 
-priv struct LoginWindow {
+pub struct LoginWindow {
     priv index: u64 = 0,
     priv buckets: Vec<LoginBucket> = [],
 }
 
-priv fn allow_login(mut window: LoginWindow, key: str, now: u64, limit: u64) -> bool {
+pub fn account_window() -> LoginWindow { LoginWindow {} }
+
+pub fn allow_login(mut window: LoginWindow, key: str, now: u64, limit: u64) -> bool {
     let index = now / WINDOW_NS
     if index != window.index {
         window.index = index

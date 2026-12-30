@@ -5,6 +5,13 @@ priv struct ProfileTokenFixture {
     priv token: str,
 }
 
+test "profile patch accepts exactly one supported string field" {
+    assert profile_name(r#"{"display_name":" Thread User "}"#) == .Some("Thread User")
+    assert profile_name(r#"{"display_name":"A","display_name":"B"}"#).is_none()
+    assert profile_name(r#"{"display_name":"A","email":"other@example.test"}"#).is_none()
+    assert profile_name(r#"{"display_name":null}"#).is_none()
+}
+
 @tag("postgres")
 test "GET users me uses the authenticated user ID, not request parameters" {
     provide {
@@ -15,7 +22,7 @@ test "GET users me uses the authenticated user ID, not request parameters" {
         let dummy = backend.auth.make_dummy_password_hash()?
         provide {
             sql.pg.Open(backend.config.database()?), backend.server.Api.Live, backend.server.Api.Http.App,
-            backend.auth.AuthRoutes(backend.config.LoginConfig {}, move dummy), UserRoutes,
+            backend.auth.AuthRoutes(backend.config.LoginConfig {}, move dummy), UserRoutes(.None),
             backend.server.HttpPolicy(http.CorsConfig { allow_origins: ["https://thread.example.test"], allow_methods: "POST", allow_headers: "Content-Type" }),
         } {
             let key = std.Uuid.v4()?.text()
@@ -45,6 +52,19 @@ test "GET users me uses the authenticated user ID, not request parameters" {
             assert !body.contains("password") && !body.contains("token") && !body.contains("updated_at")
             assert !body.contains(session.token) && !body.contains(other.id)
             assert sql.scalar<bool>("SELECT last_seen_at = created_at FROM thread.sessions WHERE user_id = $1", [sql.text(account.id)])?
+
+            let update = http.TestReq.new(.Patch, CURRENT_USER_PATH).bearer(session.token).body_json(r#"{"display_name":" Updated Profile "}"#)
+            let updated = http.call_req(update, backend.server.http_limits())
+            assert updated.status == 200 && updated.header("Cache-Control") == .Some("no-store")
+            let public_user = updated.json<CurrentUser>()?
+            assert public_user.id == account.id && public_user.email == email && public_user.display_name == "Updated Profile"
+            assert public_user.email_verified && public_user.created_at == account.created_at
+            assert !updated.body_text()?.contains("password")
+            let .Some(unchanged) = find_by_id(other.id)? else {
+                assert false
+                return
+            }
+            assert unchanged.display_name == "Other profile"
         }
     }
 }

@@ -11,7 +11,7 @@ priv fn valid_password(password: str) -> bool {
     within_chars(password, 15, 128)
 }
 
-priv fn valid_display_name(name: str) -> bool {
+pub fn valid_display_name(name: str) -> bool {
     if !within_chars(name, 1, 80) { return false }
     for c in name.chars() {
         if c < 32 || (c >= 127 && c <= 159) { return false }
@@ -23,7 +23,7 @@ priv fn ascii_alnum(c: u8) -> bool {
     ('a' <= c && c <= 'z') || ('0' <= c && c <= '9')
 }
 
-priv fn valid_email(email: str) -> bool {
+pub fn valid_email(email: str) -> bool {
     if email.len() > 254 { return false }
     let parts = email.split("@")
     if parts.len() != 2 { return false }

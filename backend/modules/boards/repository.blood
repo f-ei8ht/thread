@@ -1,0 +1,238 @@
+namespace backend.boards
+
+priv struct Outcome {
+    priv status: u16,
+    priv body: str = "",
+}
+
+priv fn status(code: u16) -> Outcome { Outcome { status: code } }
+
+priv const FIELDS: str = """
+    b.id, b.workspace_id, b.name, b.description, b.visibility, b.background_color,
+    b.created_at, b.updated_at, b.archived_at, bm.role AS board_role,
+    coalesce(bm.role = 'admin', false) AS can_manage,
+    (coalesce(bm.role = 'admin', false) OR wm.role IN ('owner', 'admin')) AS can_lifecycle,
+    (bs.user_id IS NOT NULL) AS starred,
+    (SELECT count(*) FROM thread.board_members admins WHERE admins.board_id = b.id AND admins.role = 'admin') AS admin_count
+    """
+priv const ACTOR_JOINS: str = """
+    FROM thread.boards b JOIN thread.workspace_members wm ON wm.workspace_id = b.workspace_id AND wm.user_id = $1
+    LEFT JOIN thread.board_members bm ON bm.board_id = b.id AND bm.user_id = $1
+    LEFT JOIN thread.board_stars bs ON bs.board_id = b.id AND bs.user_id = $1
+    """
+
+priv fn detail(actor: str, id: str, code: u16) -> Outcome needs { sql.Db } fails { sql.Error } {
+    let data = sql.scalar_opt<str>("""
+        SELECT row_to_json(q)::text FROM (
+            SELECT $FIELDS $ACTOR_JOINS WHERE b.id = $2 AND (b.visibility = 'workspace' OR bm.user_id IS NOT NULL)
+        ) q
+        """, [sql.text(actor), sql.text(id)])?
+    if data is .Some(body) { Outcome { status: code, body } } else { status(404) }
+}
+
+priv fn listing(actor: str, workspace: str, options: ListOptions) -> Outcome needs { sql.Db } fails { sql.Error } {
+    if options.recovery {
+        let role = backend.workspaces.role_of(workspace, actor)? ?? ""
+        if role.is_empty() { return status(404) }
+        if role == "member" { return status(403) }
+        let body = sql.scalar<str>("""
+            SELECT json_build_object('boards', coalesce(json_agg(q), '[]'::json))::text FROM (
+                SELECT b.id, b.archived_at IS NOT NULL AS archived FROM thread.boards b
+                JOIN thread.workspace_members wm ON wm.workspace_id = b.workspace_id AND wm.user_id = $1
+                WHERE b.workspace_id = $2 AND b.visibility = 'private' AND wm.role IN ('owner', 'admin')
+                  AND NOT EXISTS (SELECT 1 FROM thread.board_members bm WHERE bm.board_id = b.id AND bm.user_id = $1)
+                ORDER BY b.id LIMIT 50 OFFSET $3
+            ) q
+            """, [sql.text(actor), sql.text(workspace), sql.int(options.offset.to_i64())])?
+        return Outcome { status: 200, body }
+    }
+    if backend.workspaces.role_of(workspace, actor)?.is_none() { return status(404) }
+    let body = sql.scalar<str>("""
+        SELECT json_build_object('boards', coalesce(json_agg(q), '[]'::json))::text FROM (
+            SELECT $FIELDS $ACTOR_JOINS WHERE b.workspace_id = $2 AND (b.archived_at IS NOT NULL) = $3
+              AND (b.visibility = 'workspace' OR bm.user_id IS NOT NULL)
+            ORDER BY b.created_at, b.id LIMIT 50 OFFSET $4
+        ) q
+        """, [sql.text(actor), sql.text(workspace), sql.bool(options.archived), sql.int(options.offset.to_i64())])?
+    Outcome { status: 200, body }
+}
+
+priv fn starred(actor: str, offset: u64) -> Outcome needs { sql.Db } fails { sql.Error } {
+    let body = sql.scalar<str>("""
+        SELECT json_build_object('boards', coalesce(json_agg(q), '[]'::json))::text FROM (
+            SELECT $FIELDS $ACTOR_JOINS WHERE bs.user_id IS NOT NULL AND b.archived_at IS NULL
+              AND (b.visibility = 'workspace' OR bm.user_id IS NOT NULL)
+            ORDER BY bs.created_at DESC, b.id LIMIT 50 OFFSET $2
+        ) q
+        """, [sql.text(actor), sql.int(offset.to_i64())])?
+    Outcome { status: 200, body }
+}
+
+priv fn nullable(value: Option<str>) -> sql.Val {
+    match value { .Some(text) => sql.text(text), .None => sql.null() }
+}
+
+priv fn create(actor: str, workspace: str, input: BoardInput) -> Outcome needs { sql.Db } fails { sql.Error } {
+    sql.tx() { mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            if backend.workspaces.role_of(workspace, actor)?.is_none() || !backend.workspaces.lock_workspace(workspace)? { return status(404) }
+            if backend.workspaces.role_of(workspace, actor)?.is_none() { return status(404) }
+            let id = sql.scalar<str>("""
+                INSERT INTO thread.boards(workspace_id, created_by, name, description, visibility, background_color)
+                VALUES ($1, $2, $3, $4, $5, $6) RETURNING id
+                """, [sql.text(workspace), sql.text(actor), sql.text(input.name ?? ""), nullable(input.description),
+                    sql.text(input.visibility ?? "private"), sql.text(input.background_color ?? "slate")])?
+            let _ = sql.exec("INSERT INTO thread.board_members(board_id, workspace_id, user_id, role) VALUES ($1, $2, $3, 'admin')",
+                [sql.text(id), sql.text(workspace), sql.text(actor)])?
+            detail(actor, id, 201)?
+        }
+    }?
+}
+
+@derive(sql.Row)
+priv struct Access {
+    priv visibility: str,
+    priv archived: bool,
+    priv workspace_role: str,
+    priv board_role: Option<str>,
+}
+
+priv fn access(actor: str, id: str) -> Option<Access> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<Access>("""
+        SELECT b.visibility, b.archived_at IS NOT NULL AS archived, wm.role AS workspace_role, bm.role AS board_role
+        FROM thread.boards b JOIN thread.workspace_members wm ON wm.workspace_id = b.workspace_id AND wm.user_id = $1
+        LEFT JOIN thread.board_members bm ON bm.board_id = b.id AND bm.user_id = $1
+        WHERE b.id = $2
+        """, [sql.text(actor), sql.text(id)])?
+}
+
+pub fn member_picker_status(workspace: str, actor: str, id: str) -> u16 needs { sql.Db } fails { sql.Error } {
+    let in_workspace = sql.scalar<bool>("SELECT EXISTS (SELECT 1 FROM thread.boards WHERE id = $1 AND workspace_id = $2)",
+        [sql.text(id), sql.text(workspace)])?
+    if !in_workspace { return 404 }
+    let .Some(current) = access(actor, id)? else { return 404 }
+    if current.visibility == "private" && current.board_role.is_none() { return 404 }
+    if current.board_role != .Some("admin") { return 403 }
+    if current.archived { return 409 }
+    200
+}
+
+priv fn lifecycle(action: Action) -> bool {
+    action is .Archive || action is .Restore || action is .Delete
+}
+
+priv fn allowed(current: Access, action: Action) -> u16 {
+    let can_read = current.visibility == "workspace" || current.board_role.is_some()
+    let admin = current.board_role == .Some("admin")
+    let recovery = current.workspace_role == "owner" || current.workspace_role == "admin"
+    if lifecycle(action) {
+        if admin || recovery { return 200 }
+        return if can_read { 403 } else { 404 }
+    }
+    if !can_read { return 404 }
+    if action is .Members(_) { return 200 }
+    if !(action is .Star(_)) && !admin { return 403 }
+    if current.archived { return 409 }
+    200
+}
+
+priv fn operate(actor: str, id: str, action: Action) -> Outcome needs { sql.Db } fails { sql.Error } {
+    sql.tx() { mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            let before = access(actor, id)?
+            let .Some(previous) = before else { return status(404) }
+            let permit = allowed(previous, action)
+            if permit != 200 { return status(permit) }
+            let workspace = sql.scalar_opt<str>("SELECT workspace_id FROM thread.boards WHERE id = $1", [sql.text(id)])?
+            let .Some(parent) = workspace else { return status(404) }
+            if !backend.workspaces.lock_workspace(parent)? { return status(404) }
+            let .Some(current) = access(actor, id)? else { return status(404) }
+            let permission = allowed(current, action)
+            if permission != 200 { return status(permission) }
+            match action {
+                .Update(input) => update_board(actor, id, input)?,
+                .Archive | .Restore | .Delete => change_lifecycle(id, current.archived, action)?,
+                .Members(offset) => members(id, offset)?,
+                .Add(_) | .SetRole(_) | .Remove(_) => change_member(parent, id, current.visibility, action)?,
+                .Star(on) => change_star(actor, parent, id, on)?,
+            }
+        }
+    }?
+}
+
+priv fn update_board(actor: str, id: str, input: BoardInput) -> Outcome needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("""
+        UPDATE thread.boards SET name = coalesce($2, name), description = CASE WHEN $3 THEN $4 ELSE description END,
+            visibility = coalesce($5, visibility), background_color = coalesce($6, background_color),
+            updated_at = statement_timestamp() WHERE id = $1
+        """, [sql.text(id), nullable(input.name), sql.bool(input.set_description), nullable(input.description),
+            nullable(input.visibility), nullable(input.background_color)])?
+    if input.visibility == .Some("private") {
+        let _ = sql.exec("""
+            DELETE FROM thread.board_stars s WHERE board_id = $1 AND NOT EXISTS (
+                SELECT 1 FROM thread.board_members m WHERE m.board_id = s.board_id AND m.user_id = s.user_id)
+            """, [sql.text(id)])?
+    }
+    detail(actor, id, 200)?
+}
+
+priv fn change_lifecycle(id: str, archived: bool, action: Action) -> Outcome needs { sql.Db } fails { sql.Error } {
+    if action is .Delete {
+        if !archived { return status(409) }
+        let _ = sql.exec("DELETE FROM thread.boards WHERE id = $1", [sql.text(id)])?
+    } else if (action is .Archive) != archived {
+        let _ = sql.exec("""
+            UPDATE thread.boards SET archived_at = CASE WHEN $2 THEN statement_timestamp() ELSE NULL END,
+                updated_at = statement_timestamp() WHERE id = $1
+            """, [sql.text(id), sql.bool(action is .Archive)])?
+    }
+    status(204)
+}
+
+priv fn members(id: str, offset: u64) -> Outcome needs { sql.Db } fails { sql.Error } {
+    let body = sql.scalar<str>("""
+        SELECT json_build_object('members', coalesce(json_agg(q), '[]'::json))::text FROM (
+            SELECT m.user_id, u.display_name, m.role, m.joined_at FROM thread.board_members m
+            JOIN thread.users u ON u.id = m.user_id WHERE m.board_id = $1 ORDER BY joined_at, user_id LIMIT 50 OFFSET $2
+        ) q
+        """, [sql.text(id), sql.int(offset.to_i64())])?
+    Outcome { status: 200, body }
+}
+
+priv fn change_member(workspace: str, id: str, visibility: str, action: Action) -> Outcome needs { sql.Db } fails { sql.Error } {
+    if action is .Add(input) {
+        if backend.workspaces.role_of(workspace, input.user_id)?.is_none() { return status(404) }
+        let affected = sql.exec("""
+            INSERT INTO thread.board_members(board_id, workspace_id, user_id, role) VALUES ($1, $2, $3, $4)
+            ON CONFLICT (board_id, user_id) DO NOTHING
+            """, [sql.text(id), sql.text(workspace), sql.text(input.user_id), sql.text(input.role)])?
+        return status(if affected == 1 { 204 } else { 409 })
+    }
+    let target = match action { .Remove(user) => user.clone(), .SetRole(input) => input.user_id.clone(), _ => return status(500) }
+    let role = sql.scalar_opt<str>("SELECT role FROM thread.board_members WHERE board_id = $1 AND user_id = $2", [sql.text(id), sql.text(target)])?
+    let .Some(old) = role else { return status(404) }
+    let removing_admin = if action is .SetRole(input) { input.role == "member" } else { true }
+    if old == "admin" && removing_admin {
+        let replacement = sql.scalar<bool>("SELECT EXISTS (SELECT 1 FROM thread.board_members WHERE board_id = $1 AND role = 'admin' AND user_id <> $2)", [sql.text(id), sql.text(target)])?
+        if !replacement { return status(409) }
+    }
+    if action is .SetRole(input) {
+        let _ = sql.exec("UPDATE thread.board_members SET role = $3 WHERE board_id = $1 AND user_id = $2", [sql.text(id), sql.text(target), sql.text(input.role)])?
+    } else {
+        let _ = sql.exec("DELETE FROM thread.board_members WHERE board_id = $1 AND user_id = $2", [sql.text(id), sql.text(target)])?
+        if visibility == "private" {
+            let _ = sql.exec("DELETE FROM thread.board_stars WHERE board_id = $1 AND user_id = $2", [sql.text(id), sql.text(target)])?
+        }
+    }
+    status(204)
+}
+
+priv fn change_star(actor: str, workspace: str, id: str, on: bool) -> Outcome needs { sql.Db } fails { sql.Error } {
+    if on {
+        let _ = sql.exec("INSERT INTO thread.board_stars(board_id, workspace_id, user_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+            [sql.text(id), sql.text(workspace), sql.text(actor)])?
+    } else {
+        let _ = sql.exec("DELETE FROM thread.board_stars WHERE board_id = $1 AND user_id = $2", [sql.text(id), sql.text(actor)])?
+    }
+    status(204)
+}

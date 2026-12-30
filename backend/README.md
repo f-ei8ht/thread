@@ -97,6 +97,17 @@ Versioned login responses that reach the app use `Cache-Control: no-store`. Erro
 
 Reading the profile does not update session activity or extend expiration.
 
+## Update the profile and password
+
+| Method and path | JSON body | Success |
+| --- | --- | --- |
+| `PATCH /api/v1/users/me` | `{"display_name":"Saif Ali Khan"}` | `200` with the same public profile as `GET`. Updates only the trimmed display name and `updated_at`. |
+| `POST /api/v1/auth/change-password` | `{"current_password":"…","new_password":"…"}` | `204` with no body. Revokes all the account's sessions, including the current session. Clears the browser cookie if applicable. |
+
+Both endpoints require one credential and `Content-Type: application/json`. They reject unsupported and duplicate fields, return `Cache-Control: no-store`, and do not opt into CORS. Cookie mutations require the origin and CSRF headers described below. Bearer requests need neither. Invalid bodies return `422`; a wrong current password or a rejected cookie mutation returns `403`. Password changes accept a new password of 15–128 characters different from the current one, and can return `429` with `Retry-After`. Other errors follow the protected request conventions above. After a successful change, sign in again. A lost response does not mean the change failed; do not retry automatically.
+
+There are no Phase 08 migrations. Profile photos, email changes and verification, account deletion, and password recovery are deferred. Password recovery is required before public launch.
+
 ## Manage sessions
 
 All session endpoints require exactly one credential, use `Cache-Control: no-store`, and do not allow CORS. Desktop clients send `Authorization: Bearer <token>` without an `Origin` header. Cookie-authenticated mutations also require a single `Origin` exactly matching `AUTH_BROWSER_ORIGIN` and `X-Thread-CSRF` set to that session's `csrf_token` from browser login. Sign in again if the CSRF token is no longer available. A successful cookie mutation that revokes the current session clears `thread_session` with the same scope and security flags.
@@ -111,6 +122,66 @@ All session endpoints require exactly one credential, use `Cache-Control: no-sto
 The list returns at most 50 entries with the current session first, then newest creation time first, then descending UUID for ties. There is no pagination yet. `user_agent` can be null; timestamps are UTC RFC 3339. Responses never include session credentials, stored digests, or `last_seen_at`. Session expiry stays absolute at 720 hours.
 
 Errors are problem JSON: `400` for malformed target UUID or ambiguous credentials, `401` for missing or invalid credentials, `403` for a rejected cookie mutation, `404` for a missing, foreign, expired, or already revoked target, `503` for unavailable dependencies, and `500` for unexpected failures. Repeating a delete with another valid credential returns `404`; retrying with a revoked credential returns `401`. Once a desktop client confirms logout, remove its local token from OS credential storage.
+
+## Workspaces
+
+Workspace routes require a valid session, use `Cache-Control: no-store` and are excluded from CORS. Cookie-authenticated mutations use the existing origin and CSRF checks; native bearer requests need neither. A missing workspace or nonmember gets `404`; a member without permission gets `403`. Lists accept `?offset=0` (up to 1,000,000) and return up to 50 rows in deterministic order. A full page can be followed by another request with offset increased by 50.
+
+| Method and path, under `/api/v1` | Body | Success |
+| --- | --- | --- |
+| `GET /workspaces` | None | `200 {"workspaces":[…]}` |
+| `POST /workspaces` | `name`, optional `description` | `201` workspace, current role `owner` |
+| `GET /workspaces/:id` | None | `200` workspace |
+| `PATCH /workspaces/:id` | Either or both of `name`, `description` | `200` workspace |
+| `DELETE /workspaces/:id` | None | `204`; cascades to memberships, invitations, and boards |
+| `GET /workspaces/:id/members` | None | `200 {"members":[…]}`; IDs, names, roles, joined timestamps, no emails |
+| `PATCH /workspaces/:id/members/:user_id` | `role`: `admin` or `member` | `204` |
+| `DELETE /workspaces/:id/members/:user_id` | None | `204` |
+| `POST /workspaces/:id/leave` | None | `204` |
+| `POST /workspaces/:id/transfer-ownership` | `user_id`: an existing non-owner member | `204`; previous owner becomes admin |
+| `POST /workspaces/:id/invitations` | `email`, `role`: `admin` or `member` | `202 {"accepted":true}`; not proof that an invitation was created |
+| `GET /workspaces/:id/invitations` | None | `200 {"invitations":[…]}`; actionable pending invitations, filtered by actor role |
+| `DELETE /workspaces/:id/invitations/:invitation_id` | None | `204`; marks pending invitation revoked |
+| `GET /users/me/invitations` | None | `200 {"invitations":[…]}`; recipient-specific inbox |
+| `POST /invitations/:id/accept`, `POST /invitations/:id/decline` | None | `204`; only the intended recipient |
+
+A workspace includes `id`, `name`, `description`, `created_at`, `updated_at`, `role`, and `member_count`. Names are trimmed and limited to 1–80 characters. Descriptions are optional, up to 1,000 characters; send `null` or an empty string to clear. JSON mutations reject extra or duplicate fields (`422`). Invitations last 168 hours. Wrong-recipient, revoked, expired, and already answered invitations cannot be acted on (`404`); an acceptance whose grant is no longer authorized returns `409`. Creation returns the same `202` for missing accounts, members, and duplicate pending invitations. Owners and admins share a limit of ten attempts per account per process per fixed minute (`429` with `Retry-After`). No email is sent.
+
+| Permission | Owner | Admin | Member |
+| --- | --- | --- | --- |
+| View workspace and members | Yes | Yes | Yes |
+| Edit workspace | Yes | Yes | No |
+| Invite and revoke member invitations | Yes | Yes | No |
+| Invite and revoke admin invitations | Yes | No | No |
+| Remove regular members | Yes | Yes | No |
+| Remove admins or change roles | Yes | No | No |
+| Leave | No | Yes | Yes |
+| Transfer ownership or delete | Yes | No | No |
+
+No default workspace is created during registration. Boards, public workspaces and invitations, email delivery, logos, and custom roles are out of scope. See [SECURITY.md](SECURITY.md) for invitation privacy and [ARCHITECTURE.md](ARCHITECTURE.md) for database invariants.
+
+## Boards
+
+Board creation is available to every current workspace member. Boards default to private and the creator becomes an explicit admin. A private board requires explicit membership; a workspace-visible board is readable by every current workspace member. Explicit admin status is required for settings and membership updates. Workspace owners/admins can recover lifecycle state without gaining access to private content. See the [authorization matrix](SECURITY.md#board-authorization).
+
+| Method and path, under `/api/v1` | Body or query | Success |
+| --- | --- | --- |
+| `POST /workspaces/:id/boards` | `name`, optional `description`, `visibility`, `background_color` | `201` board |
+| `GET /workspaces/:id/boards` | `archived=true` to list archived; default is active. `scope=recovery` lists only hidden private board IDs and archive flags for workspace managers. | `200 {"boards":[…]}` |
+| `GET /boards/:id` | None | `200` board, if readable |
+| `PATCH /boards/:id` | One or more of `name`, `description`, `visibility`, `background_color` | `200` board |
+| `POST /boards/:id/archive`, `POST /boards/:id/restore` | None | `204`; idempotent |
+| `DELETE /boards/:id` | None | `204`; must already be archived |
+| `GET /boards/:id/members` | None | `200 {"members":[…]}`; explicit memberships only, no email addresses |
+| `POST /boards/:id/members` | `user_id`, `role` (`admin` or `member`) | `204`; must belong to the workspace |
+| `PATCH /boards/:id/members/:user_id` | `role` (`admin` or `member`) | `204` |
+| `DELETE /boards/:id/members/:user_id` | None | `204` |
+| `PUT /boards/:id/star`, `DELETE /boards/:id/star` | None | `204`; idempotent and personal, active readable boards only |
+| `GET /users/me/starred-boards` | None | `200 {"boards":[…]}`; active and readable only |
+
+Lists are deterministic and return up to 50 rows with `offset` pagination. Board representations include IDs, name, description, visibility, color, timestamps, nullable `board_role` and `archived_at`, `can_manage`, `can_lifecycle`, `admin_count`, and `starred`. `can_manage` describes admin authority; archived boards still reject ordinary updates. Recovery responses omit names, descriptions, member counts, and stars. Only `private` and `workspace` visibility are accepted. Colors are `slate`, `blue`, `green`, `violet`, and `amber`. Names are 1–80 characters, descriptions up to 1,000; `null` clears a description. Unknown fields are rejected.
+
+Inaccessible resources return `404`; readable resources with insufficient authority return `403`. Invalid input returns `422`. A duplicate membership, last-admin removal, archived-board edit, or deletion of an active board returns `409`. Removing an explicit member of a workspace-visible board does not remove inherited access. Board admins can use the workspace member list with `eligible_board=<board UUID>` to page through workspace members who are not already board members; this filter is unavailable for archived boards. Archive preserves settings, memberships and stars; the default boards and stars lists hide archived boards. Deletion cascades to memberships and stars. Workspace deletion cascades to its boards. Lists and cards do not exist yet; their eventual foreign keys must define deletion behavior explicitly.
 
 ## Logs and request IDs
 

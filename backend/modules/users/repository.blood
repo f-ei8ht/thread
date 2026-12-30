@@ -23,6 +23,16 @@ priv fn find_by_id(id: str) -> Option<User> needs { sql.Db } fails { sql.Error }
         """, [sql.text(id)])?
 }
 
+priv fn update_display_name(id: str, name: str) -> Option<User> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<User>("""
+        UPDATE thread.users SET display_name = $2, updated_at = statement_timestamp()
+        WHERE id = $1
+        RETURNING id, email, display_name, email_verified_at,
+            to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_at,
+            to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS updated_at
+        """, [sql.text(id), sql.text(name)])?
+}
+
 pub fn find_credentials(email: str) -> Option<Credentials> needs { sql.Db } fails { sql.Error } {
     sql.query_opt<Credentials>("SELECT id, email, display_name, password_hash FROM thread.users WHERE email = $1",
         [sql.text(normalize_email(email))])?

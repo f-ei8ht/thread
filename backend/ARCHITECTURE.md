@@ -1,6 +1,6 @@
 # Thread backend architecture
 
-Thread is one Blood executable serving JSON over HTTP. PostgreSQL is its only durable store. The application binds to localhost. Registration writes to the users repository, and login issues database-backed sessions. `GET /api/v1/users/me` consumes sessions, and protected auth routes list and revoke them. `/health` is process liveness; `/readyz` probes the database.
+Thread is one Blood executable serving JSON over HTTP. PostgreSQL is its only durable store. The application binds to localhost. Registration writes to the users repository, and login issues database-backed sessions. `GET` and `PATCH /api/v1/users/me` consume sessions, and protected auth routes list and revoke them or change the account password. `/health` is process liveness; `/readyz` probes the database.
 
 ## Layout and boundaries
 
@@ -15,6 +15,8 @@ Thread is one Blood executable serving JSON over HTTP. PostgreSQL is its only du
 | `observability/` | JSON event encoding and severity filtering through Blood's standard logger sink (`Stdio`) |
 | `security/` | Native libsodium bindings and password and token primitives |
 | `migrations/` | Ordered SQL migration definitions registered with Blood's native migrator |
+| `modules/workspaces/` | Workspace routes, role checks, transaction boundaries, and invitation lifecycle |
+| `modules/boards/` | Board routing, content visibility, lifecycle recovery, memberships, and personal stars |
 | `modules/health/` | Liveness result, independent of HTTP and PostgreSQL |
 | `modules/users/` | Identity models, parameterized user and credential queries, and the protected current-user route |
 | `modules/auth/` | Registration, credential verification, login admission, token issuance, request authentication and session management |
@@ -47,13 +49,13 @@ Local development runs Blood natively on loopback and PostgreSQL in Compose, pub
 
 ## Login and session issuance
 
-`modules/auth/login_routes.blood` enforces the transport boundaries, validates input and maps service outcomes to HTTP responses. `login_limits.blood` keeps bounded account counters shared by both endpoints, in addition to one process-wide login quota. Forwarded headers never select a rate-limit bucket. `login.blood` queries credentials once, verifies under the same password permit used by registration, and uses a startup-generated dummy hash on a miss. After releasing the permit it creates a session through the existing repository. It returns only the public identity, an opaque base64url token, and the stored expiry. The browser route puts the credential in a cookie and returns a separate session-bound CSRF tag in JSON. The native route returns the credential in JSON without a CSRF tag. Neither login handler authenticates subsequent requests.
+`modules/auth/login_routes.blood` enforces the transport boundaries, validates input and maps service outcomes to HTTP responses. `login_limits.blood` keeps bounded account counters shared by both endpoints, in addition to one process-wide login quota. Forwarded headers never select a rate-limit bucket. `login.blood` queries credentials once, verifies under the same password permit used by registration, and uses a startup-generated dummy hash on a miss. After releasing the permit it creates a session in a short transaction that locks the user row and rechecks the hash it verified. It returns only the public identity, an opaque base64url token, and the stored expiry. The browser route puts the credential in a cookie and returns a separate session-bound CSRF tag in JSON. The native route returns the credential in JSON without a CSRF tag. Neither login handler authenticates subsequent requests.
 
 ## Protected routes
 
 `modules/auth/middleware.blood` decodes one credential, hashes the raw bytes through libsodium, and resolves an unexpired, unrevoked session with an existing user. It then calls the route's Blood `ProtectedHandler` service with a typed `SessionIdentity` containing only the user ID, session ID and transport. Blood's `http.Request` has no application context slot, so the identity is passed explicitly to the handler rather than stored in the request, encoded in a header, or kept in shared state.
 
-Routes opt in by providing their handler and calling `with_session`. `modules/users/routes.blood` registers `GET /api/v1/users/me`; its handler reads the profile using the authenticated user ID, not a parameter. Public routes bypass the guard. Authentication does not grant permission to access workspace resources. Session verification is read-only and does not change `last_seen_at` or expiration.
+Routes opt in by providing their handler and calling `with_session`. `modules/users/routes.blood` registers `GET` and `PATCH /api/v1/users/me`. The handler reads or updates only the authenticated user. PATCH accepts only the display name and writes `updated_at` along with it. Public routes bypass the guard. Authentication does not grant permission to access workspace resources. Session verification is read-only and does not change `last_seen_at` or expiration.
 
 ## Session management
 
@@ -61,11 +63,27 @@ Routes opt in by providing their handler and calling `with_session`. `modules/us
 
 Handlers use the authenticated user ID for every query. The list reads only the fields needed to render up to 50 active sessions. Current-session logout uses the trusted session ID; targeted revocation requires an owned, active UUID. Logout-all is one user-scoped `UPDATE`. PostgreSQL rechecks conditional single-session updates under concurrent writes, so just one competing targeted revocation succeeds. Revocation blocks future authentication, but does not cancel requests that already passed the guard.
 
+## Password changes
+
+`modules/auth/password_change.blood` verifies the current password and hashes its replacement under the shared non-queuing password-work permit. No PostgreSQL transaction is open during this work. The replacement transaction conditionally updates the verified hash, then revokes every unrevoked session for that user. If sign-in gets the user lock first, its newly inserted session is included in revocation. If the password change gets the lock first, a login that verified the old hash cannot insert a session. A competing change using the same old hash cannot commit a second replacement. No schema change is needed.
+
 ## Identity persistence
 
 `migrations/versions.blood` registers `2` (`create_users`) and `3` (`create_sessions`) with the existing migrator. The tables use PostgreSQL UUID defaults and live in the `thread` schema. `users` keeps the Argon2id password hash separate from ordinary identity results. Identity keys use trimmed, ASCII-lowercased email with bytewise uniqueness; the database rejects non-printable or non-ASCII canonical addresses, addresses without exactly one `@` and a nonempty part on both sides, and canonical values over 254 bytes. This is a persistence policy, not complete registration validation. It does not fold provider aliases or support internationalized email addresses.
 
 `sessions` keeps only a unique 32-byte token digest, never the raw credential. Deleting a user cascades to their sessions. Session creation sets a 720-hour absolute lifetime; lookup excludes revoked or expired rows, and revocation is scoped to the owning user. Session repository operations remain private. Login calls session creation, the HTTP guard calls active lookup, and session routes call owner-scoped listing and revocation. There is no session cleanup worker.
+
+## Workspaces
+
+Migration 4 adds `workspaces`, `workspace_members`, and `workspace_invitations`. Membership is the only owner source. Its composite primary key prevents duplicate membership, a partial unique index prevents multiple owners, and deferred constraint triggers prohibit a surviving workspace without an owner. Creation inserts the workspace and owner in one transaction. Transfer demotes the old owner before promoting the recipient, in the same transaction. Deleting a workspace cascades to its memberships and invitations; user foreign keys restrict account deletion (not yet supported).
+
+Workspace authorization reads roles from PostgreSQL. Mutations take the workspace row lock before re-reading the actor role, then perform owner-scoped operations. Invitation acceptance takes that same lock before validating the pending grant, intended recipient and inviter’s current role. It marks the invitation and inserts the member atomically. The pending-invitation index prevents duplicates; resending after expiry converts the expired pending record to revoked before inserting its replacement. The inbox omits expired invitations and grants no longer backed by an authorized inviter. There is no email delivery or cleanup worker.
+
+## Boards
+
+Migration 5 adds boards, explicit board memberships and personal stars. Composite foreign keys bind each membership/star to both the board’s workspace and the user’s workspace membership. The application takes the workspace row lock before rechecking board access and writing any board state. This orders workspace removal, role changes, archival, and deletion with board mutations. Reads authorize against the current workspace and board membership, including stars and counts. Recovery is a distinct authority, not a content role.
+
+Creation inserts the board and its creator’s admin membership in one transaction. Deferred database checks reject a surviving board without an explicit admin. Workspace member removal and leave block if they would remove the last administrator of any board, including archived boards. Deleting a workspace cascades through boards, board members and stars. Removing a private-board member or making a board private discards stars that no longer have access. Restoring an archived board keeps its accessible stars and memberships. There are no list or card tables.
 
 ## PostgreSQL
 

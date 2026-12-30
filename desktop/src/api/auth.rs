@@ -42,7 +42,6 @@ struct Issued {
 struct Identity {
     id: String,
     email: String,
-    display_name: String,
 }
 #[derive(Serialize)]
 struct Login<'a> {
@@ -94,10 +93,7 @@ impl Client {
             return Err(Error::InvalidResponse);
         }
         let user = self.me(&token)?;
-        if user.id != issued.user.id
-            || user.email != issued.user.email
-            || user.display_name != issued.user.display_name
-        {
+        if user.id != issued.user.id || user.email != issued.user.email {
             return Err(Error::InvalidResponse);
         }
         Ok((token, user))
@@ -108,6 +104,32 @@ impl Client {
             "/api/v1/users/me",
             StatusCode::OK,
             None::<&()>,
+            Some(token.text()),
+        )
+    }
+    pub fn update_profile(&self, token: &Token, name: &str) -> Result<User, Error> {
+        self.json(
+            Method::PATCH,
+            "/api/v1/users/me",
+            StatusCode::OK,
+            Some(&serde_json::json!({ "display_name": name })),
+            Some(token.text()),
+        )
+    }
+    pub fn change_password(&self, token: &Token, current: &str, next: &str) -> Result<(), Error> {
+        #[derive(Serialize)]
+        struct PasswordChange<'a> {
+            current_password: &'a str,
+            new_password: &'a str,
+        }
+        self.json(
+            Method::POST,
+            "/api/v1/auth/change-password",
+            StatusCode::NO_CONTENT,
+            Some(&PasswordChange {
+                current_password: current,
+                new_password: next,
+            }),
             Some(token.text()),
         )
     }

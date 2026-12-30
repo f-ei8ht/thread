@@ -85,7 +85,7 @@ test "bearer clients can list, revoke, log out and log out all without affecting
         backend.security.initialize()?
         provide {
             sql.pg.Open(backend.config.database()?), backend.server.Api.Live, backend.server.Api.Http.App,
-            AuthRoutes(backend.config.LoginConfig {}, ""), backend.users.UserRoutes,
+            AuthRoutes(backend.config.LoginConfig {}, ""), backend.users.UserRoutes(.None),
         } {
             let user = create_user_fixture("Owner")?
             let other = create_user_fixture("Other")?
@@ -146,7 +146,7 @@ test "cookie session mutations enforce exact Origin and session-bound CSRF befor
         backend.security.initialize()?
         provide {
             sql.pg.Open(backend.config.database()?), backend.server.Api.Live, backend.server.Api.Http.App,
-            AuthRoutes(backend.config.LoginConfig { browser_origin: .Some(LOGIN_ORIGIN_FIXTURE) }, ""), backend.users.UserRoutes,
+            AuthRoutes(backend.config.LoginConfig { browser_origin: .Some(LOGIN_ORIGIN_FIXTURE) }, ""), backend.users.UserRoutes(.Some(LOGIN_ORIGIN_FIXTURE)),
         } {
             let user = create_user_fixture("Owner")?
             let first = session_fixture(user, .None)?

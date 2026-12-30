@@ -1,0 +1,97 @@
+namespace backend.workspaces
+
+priv fn invite(id: str, actor: str, input: InviteInput) -> Outcome needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("""
+        UPDATE thread.workspace_invitations i SET status = 'revoked', responded_at = statement_timestamp()
+        FROM thread.users u WHERE i.workspace_id = $1 AND i.invited_user_id = u.id AND u.email = $2
+            AND i.status = 'pending' AND i.expires_at <= statement_timestamp()
+        """, [sql.text(id), sql.text(input.email)])?
+    let _ = sql.exec("""
+        INSERT INTO thread.workspace_invitations(workspace_id, invited_user_id, invited_by, role)
+        SELECT $1, u.id, $3, $4 FROM thread.users u WHERE u.email = $2 AND NOT EXISTS (
+            SELECT 1 FROM thread.workspace_members m WHERE m.workspace_id = $1 AND m.user_id = u.id
+        ) ON CONFLICT (workspace_id, invited_user_id) WHERE status = 'pending' DO NOTHING
+        """, [sql.text(id), sql.text(input.email), sql.text(actor), sql.text(input.role)])?
+    status(202)
+}
+
+priv fn outbound(id: str, role: str, offset: u64) -> Outcome needs { sql.Db } fails { sql.Error } {
+    let body = sql.scalar<str>("""
+        SELECT json_build_object('invitations', coalesce(json_agg(q), '[]'::json))::text FROM (
+            SELECT i.id, u.display_name AS recipient, i.role, i.created_at, i.expires_at
+            FROM thread.workspace_invitations i JOIN thread.users u ON u.id = i.invited_user_id
+            WHERE i.workspace_id = $1 AND i.status = 'pending' AND i.expires_at > statement_timestamp()
+              AND ($2 = 'owner' OR i.role = 'member')
+            ORDER BY i.created_at DESC, i.id LIMIT 50 OFFSET $3
+        ) q
+        """, [sql.text(id), sql.text(role), sql.int(offset.to_i64())])?
+    Outcome { status: 200, body }
+}
+
+priv fn inbox(actor: str, offset: u64) -> Outcome needs { sql.Db } fails { sql.Error } {
+    let body = sql.scalar<str>("""
+        SELECT json_build_object('invitations', coalesce(json_agg(q), '[]'::json))::text FROM (
+            SELECT i.id, i.workspace_id, w.name AS workspace_name, u.display_name AS inviter,
+                   i.role, i.created_at, i.expires_at
+            FROM thread.workspace_invitations i JOIN thread.workspaces w ON w.id = i.workspace_id
+                JOIN thread.users u ON u.id = i.invited_by
+                JOIN thread.workspace_members m ON m.workspace_id = i.workspace_id AND m.user_id = i.invited_by
+            WHERE i.invited_user_id = $1 AND i.status = 'pending' AND i.expires_at > statement_timestamp()
+              AND (m.role = 'owner' OR (m.role = 'admin' AND i.role = 'member'))
+            ORDER BY i.created_at DESC, i.id LIMIT 50 OFFSET $2
+        ) q
+        """, [sql.text(actor), sql.int(offset.to_i64())])?
+    Outcome { status: 200, body }
+}
+
+priv fn revoke_invitation(id: str, role: str, target: str) -> Outcome needs { sql.Db } fails { sql.Error } {
+    if role == "member" { return status(403) }
+    let requested = sql.scalar_opt<str>("""
+        SELECT role FROM thread.workspace_invitations WHERE id = $1 AND workspace_id = $2
+          AND status = 'pending' AND expires_at > statement_timestamp()
+        """, [sql.text(target), sql.text(id)])?
+    let .Some(grant) = requested else { return status(404) }
+    if !can_grant(role, grant) { return status(403) }
+    let affected = sql.exec("""
+        UPDATE thread.workspace_invitations SET status = 'revoked', responded_at = statement_timestamp()
+        WHERE id = $1 AND workspace_id = $2 AND status = 'pending' AND expires_at > statement_timestamp()
+        """, [sql.text(target), sql.text(id)])?
+    status(if affected == 1 { 204 } else { 404 })
+}
+
+@derive(sql.Row)
+priv struct InvitationGrant {
+    priv invited_by: str,
+    priv role: str,
+}
+
+priv fn respond(actor: str, invitation: str, accept: bool) -> Outcome needs { sql.Db } fails { sql.Error } {
+    sql.tx() { mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            let found = sql.scalar_opt<str>("SELECT workspace_id FROM thread.workspace_invitations WHERE id = $1 AND invited_user_id = $2", [sql.text(invitation), sql.text(actor)])?
+            let .Some(id) = found else { return status(404) }
+            if !lock_workspace(id)? { return status(404) }
+            let active = sql.query_opt<InvitationGrant>("""
+                SELECT invited_by, role FROM thread.workspace_invitations
+                WHERE id = $1 AND invited_user_id = $2 AND workspace_id = $3
+                    AND status = 'pending' AND expires_at > statement_timestamp()
+                """, [sql.text(invitation), sql.text(actor), sql.text(id)])?
+            let .Some(grant) = active else { return status(404) }
+            if accept {
+                let inviter_role = role_of(id, grant.invited_by)? ?? ""
+                if !can_grant(inviter_role, grant.role) || role_of(id, actor)?.is_some() { return status(409) }
+            }
+            let next = if accept { "accepted" } else { "declined" }
+            let changed = sql.exec("""
+                UPDATE thread.workspace_invitations SET status = $4, responded_at = statement_timestamp()
+                WHERE id = $1 AND invited_user_id = $2 AND workspace_id = $3
+                  AND status = 'pending' AND expires_at > statement_timestamp()
+                """, [sql.text(invitation), sql.text(actor), sql.text(id), sql.text(next)])?
+            if changed != 1 { return status(404) }
+            if accept {
+                let _ = sql.exec("INSERT INTO thread.workspace_members(workspace_id, user_id, role) VALUES ($1, $2, $3)", [sql.text(id), sql.text(actor), sql.text(grant.role)])?
+            }
+            status(204)
+        }
+    }?
+}

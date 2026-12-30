@@ -6,10 +6,11 @@ pub fn is_current_user_path(path: [u8]) -> bool {
     std.bytes.eq(path, CURRENT_USER_PATH)
 }
 
-pub layer UserRoutes: http.App needs { http.App, sql.Db, backend.security.Sodium } {
+pub layer UserRoutes(move browser_origin: Option<str>): http.App needs { http.App, sql.Db, backend.security.Sodium } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
         b.add(.Get, CURRENT_USER_PATH, 0xfffffff3)?
+        b.add(.Patch, CURRENT_USER_PATH, 0xfffffff8)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -17,6 +18,7 @@ pub layer UserRoutes: http.App needs { http.App, sql.Db, backend.security.Sodium
             return http.App.handle(mut req)
         }
         provide { CurrentUserHandler } {
+            if req.method() == .Patch { return backend.auth.with_mutating_session(req, browser_origin) }
             backend.auth.with_session(req)
         }
     }

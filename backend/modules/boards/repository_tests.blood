@@ -1,0 +1,49 @@
+namespace backend.boards
+
+test "private recovery never grants board content or editing permission" {
+    let recovery = Access { visibility: "private", archived: false, workspace_role: "admin", board_role: .None }
+    assert allowed(recovery, .Archive) == 200 && allowed(recovery, .Delete) == 200
+    assert allowed(recovery, .Members(0)) == 404 && allowed(recovery, .Star(true)) == 404
+    assert allowed(recovery, .Update(BoardInput {})) == 404
+    let inherited = Access { visibility: "workspace", archived: false, workspace_role: "member", board_role: .None }
+    assert allowed(inherited, .Members(0)) == 200 && allowed(inherited, .Star(true)) == 200
+    assert allowed(inherited, .Update(BoardInput {})) == 403 && allowed(inherited, .Archive) == 403
+    let archived = Access { visibility: "private", archived: true, workspace_role: "member", board_role: .Some("admin") }
+    assert allowed(archived, .Members(0)) == 200 && allowed(archived, .Restore) == 200
+    assert allowed(archived, .Star(true)) == 409 && allowed(archived, .Update(BoardInput {})) == 409
+}
+
+test "board filters are bounded and palette is closed" {
+    assert list_options("archived=true&offset=50", true).is_some()
+    assert list_options("archived=true&scope=recovery", true).is_none()
+    assert list_options("offset=1000001", true).is_none()
+    assert list_options("offset=0&offset=50", true).is_none()
+    assert valid_color("blue") && !valid_color("#345678")
+}
+
+@tag("postgres")
+test "a board with no administrator cannot commit" {
+    provide {
+        std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+    } {
+        provide { sql.pg.Open(backend.config.database()?) } {
+            let name = std.Uuid.v4()?.text()
+            let user = backend.users.create("$name@example.test", r"$argon2id$fixture", "Board Trigger Fixture")?
+            let workspace = sql.tx() { mut tx =>
+                provide { sql.InTx(tx.id()) } {
+                    let id = sql.scalar<str>("INSERT INTO thread.workspaces(name) VALUES ($1) RETURNING id", [sql.text(name)])?
+                    let _ = sql.exec("INSERT INTO thread.workspace_members(workspace_id,user_id,role) VALUES ($1,$2,'owner')", [sql.text(id), sql.text(user.id)])?
+                    id
+                }
+            }?
+            let result = try sql.exec("INSERT INTO thread.boards(workspace_id,created_by,name) VALUES ($1,$2,$3)", [sql.text(workspace), sql.text(user.id), sql.text(name)])
+            assert result.is_err()
+            assert sql.scalar<i64>("SELECT count(*) FROM thread.boards WHERE workspace_id=$1", [sql.text(workspace)])? == 0
+            let board = create(user.id, workspace, BoardInput { name: .Some(name) })?
+            assert board.status == 201
+            assert sql.scalar<i64>("SELECT count(*) FROM thread.board_members WHERE workspace_id=$1 AND user_id=$2 AND role='admin'", [sql.text(workspace), sql.text(user.id)])? == 1
+            let _ = sql.exec("DELETE FROM thread.workspaces WHERE id=$1", [sql.text(workspace)])?
+        }
+    }
+}

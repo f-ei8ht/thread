@@ -1,0 +1,196 @@
+namespace backend.boards
+
+priv const ROOT: str = "/api/v1/workspaces/{id}/boards"
+priv const DETAIL: str = "/api/v1/boards/{id}"
+priv const ARCHIVE: str = "/api/v1/boards/{id}/archive"
+priv const RESTORE: str = "/api/v1/boards/{id}/restore"
+priv const MEMBERS: str = "/api/v1/boards/{id}/members"
+priv const MEMBER: str = "/api/v1/boards/{id}/members/{user_id}"
+priv const STAR: str = "/api/v1/boards/{id}/star"
+priv const STARS: str = "/api/v1/users/me/starred-boards"
+priv const FIRST: u32 = 0xffffffc0
+priv const LAST: u32 = 0xffffffcd
+
+priv struct BoardInput {
+    priv name: Option<str> = .None,
+    priv description: Option<str> = .None,
+    priv set_description: bool = false,
+    priv visibility: Option<str> = .None,
+    priv background_color: Option<str> = .None,
+}
+priv struct MemberInput {
+    priv user_id: str,
+    priv role: str,
+}
+@derive(Copy)
+priv struct ListOptions {
+    priv offset: u64 = 0,
+    priv archived: bool = false,
+    priv recovery: bool = false,
+}
+priv enum Action {
+    Update(BoardInput), Archive, Restore, Delete, Members(u64), Add(MemberInput), SetRole(MemberInput), Remove(str), Star(bool),
+}
+
+pub fn is_board_path(path: [u8]) -> bool {
+    std.bytes.eq(path, STARS) || (path.len >= 15 && std.bytes.eq(path[..15], "/api/v1/boards/"))
+}
+
+pub layer BoardRoutes(move origin: Option<str>): http.App needs { http.App, sql.Db, backend.security.Sodium } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+        b.add(.Get, ROOT, FIRST)?
+        b.add(.Post, ROOT, 0xffffffc1)?
+        b.add(.Get, DETAIL, 0xffffffc2)?
+        b.add(.Patch, DETAIL, 0xffffffc3)?
+        b.add(.Delete, DETAIL, 0xffffffc4)?
+        b.add(.Post, ARCHIVE, 0xffffffc5)?
+        b.add(.Post, RESTORE, 0xffffffc6)?
+        b.add(.Get, MEMBERS, 0xffffffc7)?
+        b.add(.Post, MEMBERS, 0xffffffc8)?
+        b.add(.Patch, MEMBER, 0xffffffc9)?
+        b.add(.Delete, MEMBER, 0xffffffca)?
+        b.add(.Put, STAR, 0xffffffcb)?
+        b.add(.Delete, STAR, 0xffffffcc)?
+        b.add(.Get, STARS, LAST)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.match_status != 200 || req.route_id() < FIRST || req.route_id() > LAST { return http.App.handle(mut req) }
+        provide { BoardHandler } {
+            if req.method() == .Get || req.method() == .Head { return backend.auth.with_session(req) }
+            backend.auth.with_mutating_session(req, origin)
+        }
+    }
+}
+
+priv layer BoardHandler: backend.auth.ProtectedHandler needs { sql.Db } {
+    fn handle(req: http.Request, identity: backend.auth.SessionIdentity) -> http.Response {
+        let result = dispatch(req, identity.user_id) catch { err => return backend.auth.session_problem(backend.auth.session_database_error(err)) }
+        if result.status >= 400 { return http.Response.status_problem(result.status) }
+        if result.status == 204 { return http.Response.empty(204) }
+        http.Response.text(result.status, result.body.clone()).with_content_type("application/json")
+    }
+}
+
+priv fn dispatch(req: http.Request, actor: str) -> Outcome needs { sql.Db } fails { sql.Error } {
+    let read = req.method() == .Get || req.method() == .Head
+    let path = req.route_pattern() ?? ""
+    let .Some(options) = list_options(req.query(), path == ROOT && read) else { return status(422) }
+    if path == STARS { return starred(actor, options.offset)? }
+    let .Some(id) = backend.workspaces.uuid_parameter(req.param(0)) else { return status(404) }
+    if path == ROOT {
+        if read { return listing(actor, id, options)? }
+        if backend.workspaces.role_of(id, actor)?.is_none() { return status(404) }
+        let .Some(data) = parse_input(req, true) else { return status(422) }
+        return create(actor, id, data)?
+    }
+    if path == DETAIL && read { return detail(actor, id, 200)? }
+    let .Some(current) = access(actor, id)? else { return status(404) }
+    if path == ARCHIVE { return operate(actor, id, .Archive)? }
+    if path == RESTORE { return operate(actor, id, .Restore)? }
+    if path == DETAIL && req.method() == .Delete { return operate(actor, id, .Delete)? }
+    if current.visibility == "private" && current.board_role.is_none() { return status(404) }
+    if path == MEMBERS && read { return operate(actor, id, .Members(options.offset))? }
+    if path == STAR { return operate(actor, id, .Star(req.method() == .Put))? }
+    if current.board_role != .Some("admin") { return status(403) }
+    if current.archived { return status(409) }
+    if path == DETAIL {
+        let .Some(input) = parse_input(req, false) else { return status(422) }
+        return operate(actor, id, .Update(input))?
+    }
+    if path == MEMBERS {
+        let .Some(input) = parse_member(req, .None) else { return status(422) }
+        return operate(actor, id, .Add(input))?
+    }
+    let .Some(user) = backend.workspaces.uuid_parameter(req.param(1)) else { return status(404) }
+    if req.method() == .Delete { return operate(actor, id, .Remove(user))? }
+    let .Some(input) = parse_member(req, .Some(user)) else { return status(422) }
+    operate(actor, id, .SetRole(input))?
+}
+
+priv fn parse_input(req: http.Request, creating: bool) -> Option<BoardInput> {
+    let .Some(doc) = backend.workspaces.read_json(req) else { return .None }
+    let root = doc.root()
+    let input = BoardInput {}
+    let count: u64 = 0
+    if root.get("name") is .Some(node) {
+        let .Some(value) = node.as_str() else { return .None }
+        let name = value.trim()
+        if !backend.auth.valid_display_name(name) { return .None }
+        input.name = .Some(name)
+        count += 1
+    } else if creating { return .None }
+    if root.get("description") is .Some(node) {
+        input.set_description = true
+        count += 1
+        if !node.is_null() {
+            let .Some(value) = node.as_str() else { return .None }
+            let desc = value.trim()
+            let chars: u64 = 0
+            for c in desc.chars() {
+                if (c < 32 && c != 9 && c != 10 && c != 13) || (c >= 127 && c <= 159) { return .None }
+                chars += 1
+            }
+            if chars > 1000 { return .None }
+            if !desc.is_empty() { input.description = .Some(desc) }
+        }
+    }
+    if root.get("visibility") is .Some(node) {
+        let .Some(value) = node.as_str() else { return .None }
+        if value != "private" && value != "workspace" { return .None }
+        input.visibility = .Some(value)
+        count += 1
+    }
+    if root.get("background_color") is .Some(node) {
+        let .Some(value) = node.as_str() else { return .None }
+        if !valid_color(value) { return .None }
+        input.background_color = .Some(value)
+        count += 1
+    }
+    if count == 0 || count != root.len() { return .None }
+    .Some(input)
+}
+
+priv fn valid_color(value: str) -> bool {
+    value == "slate" || value == "blue" || value == "green" || value == "violet" || value == "amber"
+}
+
+priv fn parse_member(req: http.Request, target: Option<str>) -> Option<MemberInput> {
+    let .Some(doc) = backend.workspaces.read_json(req) else { return .None }
+    let root = doc.root()
+    let .Some(field) = root.get("role") else { return .None }
+    let .Some(role) = field.as_str() else { return .None }
+    if role != "admin" && role != "member" { return .None }
+    if target is .Some(user_id) {
+        if root.len() != 1 { return .None }
+        return .Some(MemberInput { user_id: user_id.clone(), role })
+    }
+    if root.len() != 2 { return .None }
+    let .Some(user) = root.get("user_id") else { return .None }
+    let .Some(user_id) = backend.workspaces.uuid_parameter(user.as_str()) else { return .None }
+    .Some(MemberInput { user_id, role })
+}
+
+priv fn list_options(query: [u8], workspace_list: bool) -> Option<ListOptions> {
+    let result = ListOptions {}
+    if query.len == 0 { return .Some(result) }
+    let text = std.text.from_utf8_slice(query) catch { std.Malformed { .. } => return .None }
+    let offset_seen = false
+    let archived_seen = false
+    for item in text.split("&") {
+        if item.starts_with("offset=") && !offset_seen {
+            let offset = std.num.parse_u64(item[7..]) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+            if offset > 1000000 { return .None }
+            result.offset = offset
+            offset_seen = true
+        } else if workspace_list && !archived_seen && (item == "archived=true" || item == "archived=false") {
+            result.archived = item == "archived=true"
+            archived_seen = true
+        } else if workspace_list && !result.recovery && item == "scope=recovery" {
+            result.recovery = true
+        } else { return .None }
+    }
+    if result.recovery && archived_seen { return .None }
+    .Some(result)
+}

@@ -9,9 +9,25 @@ priv struct CurrentUser {
     priv created_at: str,
 }
 
+priv fn profile_name(body: [u8]) -> Option<str> {
+    let doc = std.json.Doc.parse_bytes(body) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    if !root.is_object() || root.len() != 1 { return .None }
+    let .Some(field) = root.get("display_name") else { return .None }
+    let .Some(name) = field.as_str() else { return .None }
+    .Some(name.trim())
+}
+
 priv layer CurrentUserHandler: backend.auth.ProtectedHandler needs { sql.Db } {
-    fn handle(_req: http.Request, identity: backend.auth.SessionIdentity) -> http.Response {
-        let user = find_by_id(identity.user_id) catch { err => return backend.auth.session_problem(backend.auth.session_database_error(err)) }
+    fn handle(req: http.Request, identity: backend.auth.SessionIdentity) -> http.Response {
+        let user = if req.method() == .Patch {
+            if !backend.auth.has_json_body(req) { return http.Response.status_problem(422) }
+            let .Some(name) = profile_name(req.body_bytes()) else { return http.Response.status_problem(422) }
+            if !backend.auth.valid_display_name(name) { return http.Response.status_problem(422) }
+            update_display_name(identity.user_id, name) catch { err => return backend.auth.session_problem(backend.auth.session_database_error(err)) }
+        } else {
+            find_by_id(identity.user_id) catch { err => return backend.auth.session_problem(backend.auth.session_database_error(err)) }
+        }
         let .Some(record) = user else { return backend.auth.session_problem(.Unauthorized) }
         http.Response.json(200, CurrentUser {
             id: record.id,

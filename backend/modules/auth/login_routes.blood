@@ -46,7 +46,7 @@ priv fn single_header(req: http.Request, name: str) -> Option<str> {
     req.header(name)
 }
 
-priv fn has_json_body(req: http.Request) -> bool {
+pub fn has_json_body(req: http.Request) -> bool {
     let .Some(media_type) = single_header(req, "Content-Type") else { return false }
     let base = media_type.split(";").get_cloned(0) ?? ""
     std.text.ascii_lower_str(base.trim()) == "application/json"

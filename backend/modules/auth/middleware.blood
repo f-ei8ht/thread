@@ -104,6 +104,10 @@ pub fn with_session(req: http.Request) -> http.Response needs { ProtectedHandler
     with_session_policy(req, .Read)
 }
 
+pub fn with_mutating_session(req: http.Request, origin: Option<str>) -> http.Response needs { ProtectedHandler, sql.Db, backend.security.Sodium } {
+    with_session_policy(req, .Mutation(origin.clone()))
+}
+
 priv fn with_session_policy(req: http.Request, policy: SessionUse) -> http.Response needs { ProtectedHandler, sql.Db, backend.security.Sodium } {
     let identity = require_session(req, policy) catch { err => return session_problem(err).with_header("Cache-Control", "no-store") }
     ProtectedHandler.handle(req, identity).with_header("Cache-Control", "no-store")

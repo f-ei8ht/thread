@@ -14,6 +14,16 @@ priv fn create_session(user_id: str, token_hash: [u8; 32], user_agent: Option<st
         """, [sql.text(user_id), sql.bytes(token_hash), agent])?
 }
 
+// Both issuance and password replacement serialize on the user row, after password work.
+priv fn issue_verified_session(user_id: str, verified_hash: str, digest: [u8; 32], agent: Option<str>) -> Option<Session> needs { sql.Db } fails { sql.Error } {
+    sql.tx() { mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            let current = sql.scalar<bool>("SELECT EXISTS (SELECT 1 FROM thread.users WHERE id = $1 AND password_hash = $2 FOR UPDATE)", [sql.text(user_id), sql.text(verified_hash)])?
+            if current { .Some(create_session(user_id, digest, agent)?) } else { .None }
+        }
+    }?
+}
+
 priv fn find_active_session(token_hash: [u8; 32]) -> Option<Session> needs { sql.Db } fails { sql.Error } {
     sql.query_opt<Session>("""
         SELECT s.id, s.user_id, s.created_at,

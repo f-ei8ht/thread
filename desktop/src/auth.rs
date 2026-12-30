@@ -1,7 +1,13 @@
-use rune::{
-    App, AppSpec, Cx, El, Latest, ScrollSpec, TextEdit, col, el, row, text, text_input,
-    tok::{self, type_},
+use crate::boards::{self, BoardState};
+use crate::workspaces::{self, Job, Target, Update, WorkspaceState};
+use crate::{
+    controls::{self, ButtonStyle},
+    theme::opencode,
 };
+use rune::{
+    App, AppSpec, Cx, El, Latest, ScrollSpec, TextEdit, col, row, text, text_input, tok::type_,
+};
+use thread_desktop::api::{boards::Board, workspaces::Workspace};
 use thread_desktop::{
     api::{Client, Error, Session, Token, User},
     config::Backend,
@@ -17,7 +23,9 @@ struct Account {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Home,
+    Boards,
     Settings,
+    Security,
     Sessions,
 }
 #[derive(Clone, Copy)]
@@ -26,6 +34,11 @@ enum Pending {
     Restore,
     Register,
     SignIn,
+    ProfileLoad,
+    ProfileSave,
+    Workspaces,
+    Boards,
+    PasswordChange,
     Sessions,
     SignOut,
 }
@@ -43,6 +56,7 @@ enum Confirm {
     All,
     Revoke(String, bool),
     Local,
+    PasswordChange,
 }
 pub(super) struct State {
     client: Client,
@@ -54,16 +68,22 @@ pub(super) struct State {
     name: TextEdit,
     password: TextEdit,
     confirm_password: TextEdit,
+    current_password: TextEdit,
+    profile_name: TextEdit,
+    password_uncertain: bool,
     notice: &'static str,
     logout_failed: bool,
     page: Page,
     sessions: Option<Vec<Session>>,
     confirm: Option<Confirm>,
+    pub(super) workspaces: WorkspaceState,
+    pub(super) boards: BoardState,
 }
 impl Drop for State {
     fn drop(&mut self) {
         self.password.text.zeroize();
         self.confirm_password.text.zeroize();
+        self.current_password.text.zeroize();
     }
 }
 
@@ -79,6 +99,11 @@ enum Done {
     ActionFailed(Account, Error),
     SignedOut(bool),
     LocalFailed,
+    Profile(Account, Result<User, Error>, bool),
+    PasswordChanged(bool),
+    PasswordFailed(Account, Error),
+    Workspace(Account, Box<Update>, Vec<Board>),
+    Board(Account, Box<boards::Update>),
 }
 fn unauthorized(error: Error) -> bool {
     matches!(error, Error::Http(401) | Error::Problem(401))
@@ -96,7 +121,7 @@ fn message(error: Error) -> &'static str {
         _ => "Thread received an unexpected response. Try again.",
     }
 }
-fn input(secure: bool) -> TextEdit {
+pub(super) fn input(secure: bool) -> TextEdit {
     let mut value = TextEdit::default();
     value.set_single_line(true);
     if secure { value.secure() } else { value }
@@ -114,11 +139,16 @@ impl State {
             name: input(false),
             password: input(true),
             confirm_password: input(true),
+            current_password: input(true),
+            profile_name: input(false),
+            password_uncertain: false,
             notice: "",
             logout_failed: false,
             page: Page::Home,
             sessions: None,
             confirm: None,
+            workspaces: WorkspaceState::default(),
+            boards: BoardState::default(),
         }
     }
     fn wipe(&mut self) {
@@ -126,6 +156,8 @@ impl State {
         self.confirm_password.text.zeroize();
         self.password = input(true);
         self.confirm_password = input(true);
+        self.current_password.text.zeroize();
+        self.current_password = input(true);
     }
     fn restore(&mut self, initial: bool) {
         self.screen = Screen::Busy(if initial {
@@ -220,12 +252,200 @@ impl State {
             _ => unreachable!(),
         }
     }
+    fn navigate(&mut self, page: Page) {
+        self.wipe();
+        if page != Page::Boards {
+            self.boards.apply(boards::Panel::None);
+        }
+        self.page = page;
+        self.confirm = None;
+        self.notice = "";
+    }
+
+    pub(super) fn showing_workspaces(&self) -> bool {
+        self.page == Page::Home
+    }
+
+    pub(super) fn clear_notice(&mut self) {
+        self.notice = "";
+    }
+
+    pub(super) fn workspace_fetch(&mut self, target: Target) {
+        self.workspace_job(Job::Fetch(target));
+    }
+
+    pub(super) fn workspace_job(&mut self, job: Job) {
+        if !matches!(self.screen, Screen::SignedIn(_)) {
+            return;
+        }
+        let Some(account) = self.take_account(Pending::Workspaces) else {
+            return;
+        };
+        self.navigate(Page::Home);
+        self.result.request(
+            (self.client.clone(), self.store.clone(), account, job),
+            |(client, store, account, job)| {
+                let update = job.run(&client, &account.token);
+                if update.data.as_ref().is_err_and(|e| unauthorized(*e)) {
+                    return Done::SignedOut(account.saved && store.clear().is_err());
+                }
+                match client.starred_boards(&account.token, 0) {
+                    Err(e) if unauthorized(e) => {
+                        Done::SignedOut(account.saved && store.clear().is_err())
+                    }
+                    result => {
+                        Done::Workspace(account, Box::new(update), result.unwrap_or_default())
+                    }
+                }
+            },
+        );
+    }
+
+    pub(super) fn open_board_create(&mut self, workspace: Workspace) {
+        self.navigate(Page::Boards);
+        self.boards.apply(boards::Panel::Create(workspace));
+    }
+
+    pub(super) fn board_fetch(&mut self, target: boards::Target, fallback: Option<String>) {
+        self.board_job(boards::Job::Fetch(target), fallback);
+    }
+
+    pub(super) fn board_job(&mut self, job: boards::Job, fallback: Option<String>) {
+        if !matches!(self.screen, Screen::SignedIn(_)) {
+            return;
+        }
+        let Some(account) = self.take_account(Pending::Boards) else {
+            return;
+        };
+        let fallback = fallback.or_else(|| self.boards.workspace_id().map(str::to_owned));
+        self.navigate(Page::Boards);
+        self.result.request(
+            (
+                self.client.clone(),
+                self.store.clone(),
+                account,
+                job,
+                fallback,
+            ),
+            |(client, store, account, job, fallback)| {
+                let update = job.run(&client, &account.token, fallback);
+                if update.panel.as_ref().is_err_and(|e| unauthorized(*e)) {
+                    Done::SignedOut(account.saved && store.clear().is_err())
+                } else {
+                    Done::Board(account, Box::new(update))
+                }
+            },
+        );
+    }
+
+    fn profile_valid(&self, user: &User) -> bool {
+        let name = self.profile_name.text.trim();
+        name != user.display_name
+            && (1..=80).contains(&name.chars().count())
+            && !name.chars().any(char::is_control)
+    }
+
+    fn open_profile(&mut self) {
+        self.navigate(Page::Settings);
+        if let Screen::SignedIn(account) = &self.screen {
+            self.profile_name = input(false);
+            self.profile_name
+                .text
+                .clone_from(&account.user.display_name);
+        }
+        self.request_profile(None);
+    }
+
+    fn save_profile(&mut self) {
+        if self.page == Page::Settings
+            && matches!(&self.screen, Screen::SignedIn(a) if self.profile_valid(&a.user))
+        {
+            self.request_profile(Some(self.profile_name.text.trim().to_owned()));
+        }
+    }
+
+    fn request_profile(&mut self, name: Option<String>) {
+        let saving = name.is_some();
+        let Some(account) = self.take_account(if saving {
+            Pending::ProfileSave
+        } else {
+            Pending::ProfileLoad
+        }) else {
+            return;
+        };
+        self.result.request(
+            (self.client.clone(), self.store.clone(), account, name),
+            move |(client, store, account, name)| {
+                let outcome = match name {
+                    Some(name) => client.update_profile(&account.token, &name),
+                    None => client.me(&account.token),
+                }
+                .and_then(|user| {
+                    if user.id == account.user.id && user.email == account.user.email {
+                        Ok(user)
+                    } else {
+                        Err(Error::InvalidResponse)
+                    }
+                });
+                if outcome.as_ref().is_err_and(|e| unauthorized(*e)) {
+                    Done::SignedOut(account.saved && store.clear().is_err())
+                } else {
+                    Done::Profile(account, outcome, saving)
+                }
+            },
+        );
+    }
+
+    fn password_valid(&self) -> bool {
+        !self.password_uncertain
+            && !self.current_password.text.is_empty()
+            && self.current_password.text.len() <= 512
+            && (15..=128).contains(&self.password.text.chars().count())
+            && self.password.text != self.current_password.text
+            && self.password.text == self.confirm_password.text
+    }
+
+    fn change_password(&mut self) {
+        if self.page != Page::Security
+            || !matches!(self.confirm, Some(Confirm::PasswordChange))
+            || !self.password_valid()
+        {
+            return;
+        }
+        let Some(account) = self.take_account(Pending::PasswordChange) else {
+            return;
+        };
+        self.confirm = None;
+        let current = Zeroizing::new(std::mem::take(&mut self.current_password.text));
+        let next = Zeroizing::new(std::mem::take(&mut self.password.text));
+        self.wipe();
+        self.result.request(
+            (
+                self.client.clone(),
+                self.store.clone(),
+                account,
+                current,
+                next,
+            ),
+            |(client, store, account, current, next)| match client.change_password(
+                &account.token,
+                &current,
+                &next,
+            ) {
+                Ok(()) => Done::PasswordChanged(account.saved && store.clear().is_err()),
+                Err(e) if unauthorized(e) => {
+                    Done::SignedOut(account.saved && store.clear().is_err())
+                }
+                Err(e) => Done::PasswordFailed(account, e),
+            },
+        );
+    }
+
     fn list(&mut self) {
         let Some(account) = self.take_account(Pending::Sessions) else {
             return;
         };
-        self.page = Page::Sessions;
-        self.notice = "";
+        self.navigate(Page::Sessions);
         self.result.request(
             (self.client.clone(), self.store.clone(), account),
             |(client, store, account)| {
@@ -243,6 +463,7 @@ impl State {
             return;
         };
         self.confirm = None;
+        self.wipe();
         self.result.request(
             (self.client.clone(), self.store.clone(), account),
             move |(client, store, account)| {
@@ -295,12 +516,28 @@ impl State {
         let Some(done) = self.result.take() else {
             return false;
         };
+        let signed_in = matches!(done, Done::SignedIn(_));
         self.apply_result(done);
+        if signed_in {
+            self.workspace_fetch(Target::Home(0));
+        }
         true
     }
 
     fn apply_result(&mut self, done: Done) {
         self.logout_failed = false;
+        if matches!(
+            done,
+            Done::NoSession | Done::LocalFailed | Done::SignedOut(_) | Done::PasswordChanged(_)
+        ) {
+            self.navigate(Page::Home);
+            self.register = false;
+            self.sessions = None;
+            self.profile_name = input(false);
+            self.workspaces = WorkspaceState::default();
+            self.boards = BoardState::default();
+            self.password_uncertain = false;
+        }
         self.screen = match done {
             Done::NoSession => {
                 self.notice = "";
@@ -318,9 +555,96 @@ impl State {
                 } else {
                     "Session ended. Sign in to continue."
                 };
-                self.register = false;
-                self.sessions = None;
                 Screen::SignedOut
+            }
+            Done::Board(account, update) => {
+                if let Some(stars) = update.stars {
+                    self.boards.stars = stars;
+                }
+                match update.panel {
+                    Ok(panel) => {
+                        self.boards.apply(panel);
+                        self.notice = update.notice;
+                    }
+                    Err(error) => {
+                        if update.clear {
+                            self.workspaces.back_from_error();
+                            self.navigate(Page::Home);
+                        } else if matches!(self.boards.panel, boards::Panel::None) {
+                            self.navigate(Page::Home);
+                        }
+                        self.notice = if !update.notice.is_empty() {
+                            update.notice
+                        } else if matches!(error, Error::Http(409) | Error::Problem(409)) {
+                            "This action conflicts with the board's state. Archived boards are read-only, and every board needs an admin."
+                        } else {
+                            message(error)
+                        };
+                    }
+                }
+                Screen::SignedIn(account)
+            }
+            Done::Workspace(account, update, stars) => {
+                self.boards.stars = stars;
+                match update.data {
+                    Ok(data) => {
+                        self.workspaces.apply(data, update.refreshed);
+                        self.notice = update.notice;
+                    }
+                    Err(error) => {
+                        let missing = matches!(error, Error::Http(404) | Error::Problem(404));
+                        let forbidden = matches!(error, Error::Http(403) | Error::Problem(403));
+                        if missing || forbidden || update.saved {
+                            self.workspaces.back_from_error();
+                            if let Some(list) = update.refreshed {
+                                self.workspaces.list = list;
+                            }
+                        }
+                        self.notice = if update.saved {
+                            "Changes were saved, but the view could not be refreshed."
+                        } else if missing {
+                            "This workspace or invitation is no longer available."
+                        } else if forbidden {
+                            "Your workspace role does not allow that action."
+                        } else if matches!(error, Error::Http(409) | Error::Problem(409)) {
+                            "This action conflicts with current invitations or memberships. The last board admin cannot leave or be removed."
+                        } else {
+                            message(error)
+                        };
+                    }
+                }
+                Screen::SignedIn(account)
+            }
+            Done::Profile(mut account, outcome, saving) => {
+                match outcome {
+                    Ok(user) => {
+                        self.profile_name = input(false);
+                        self.profile_name.text.clone_from(&user.display_name);
+                        account.user = user;
+                        self.notice = if saving { "Profile saved." } else { "" };
+                    }
+                    Err(error) => self.notice = message(error),
+                }
+                Screen::SignedIn(account)
+            }
+            Done::PasswordChanged(clear_failed) => {
+                self.notice = if clear_failed {
+                    "Password changed and all sessions ended, but the saved credential could not be removed. Remove it in your system keyring."
+                } else {
+                    "Password changed. Sign in with your new password."
+                };
+                Screen::SignedOut
+            }
+            Done::PasswordFailed(account, error) => {
+                self.notice = match error {
+                    Error::Http(403) | Error::Problem(403) => "Current password is incorrect.",
+                    Error::Http(422 | 429) | Error::Problem(422 | 429) => message(error),
+                    _ => {
+                        self.password_uncertain = true;
+                        "Thread could not confirm whether the password changed. Sign out locally, then try signing in with the new password."
+                    }
+                };
+                Screen::SignedIn(account)
             }
             Done::RestoreFailed => Screen::RestoreFailed,
             Done::StorageFailed => Screen::StorageFailed,
@@ -334,6 +658,7 @@ impl State {
                 Screen::SignedOut
             }
             Done::SignedIn(account) => {
+                self.password_uncertain = false;
                 self.page = Page::Home;
                 self.notice = "";
                 self.sessions = None;
@@ -373,40 +698,37 @@ pub fn app(backend: Backend) -> App<State> {
         })
 }
 
-fn button(
+pub(super) fn button(
     key: impl Into<String>,
     title: &'static str,
     primary: bool,
     action: impl Fn(&mut State) + 'static,
 ) -> El {
-    let t = tok::theme(true);
-    row()
+    let style = if primary {
+        ButtonStyle::Primary
+    } else {
+        ButtonStyle::Neutral
+    };
+    controls::button(&opencode(true), title, style)
         .key(key.into())
-        .role("button")
-        .label(title)
-        .focusable(true)
-        .focus_ring(2., 2., tok::accent(0, true))
-        .h(36.)
-        .px(12.)
-        .center()
-        .radius(7.)
-        .fill(if primary {
-            tok::accent(0, true)
-        } else {
-            t.card
-        })
-        .border(1., t.card_border)
-        .cursor(rune::Cursor::Pointer)
         .on_press(action)
-        .child(text(title).font(type_::LABEL).color(t.text))
 }
-fn title(value: &str) -> El {
-    text(value).font(type_::TITLE).color(tok::theme(true).text)
+
+pub(super) fn nav_button(
+    key: impl Into<String>,
+    title: &str,
+    selected: bool,
+    action: impl Fn(&mut State) + 'static,
+) -> El {
+    controls::button(&opencode(true), title, ButtonStyle::Navigation { selected })
+        .key(key.into())
+        .on_press(action)
 }
-fn note(value: &str) -> El {
-    text(value)
-        .font(type_::BODY)
-        .color(tok::theme(true).text_secondary)
+pub(super) fn title(value: &str) -> El {
+    text(value).font(type_::TITLE).color(opencode(true).text)
+}
+pub(super) fn note(value: &str) -> El {
+    text(value).font(type_::BODY).color(opencode(true).muted)
 }
 static EYE: rune::Icon = rune::Icon {
     name: "password-eye",
@@ -419,14 +741,13 @@ static EYE_OFF: rune::Icon = rune::Icon {
     body: include_str!("../assets/icons/phosphor/eye-slash.svg.inc"),
 };
 
-fn field(
+pub(super) fn field(
     key: &'static str,
     label: &'static str,
     data: &TextEdit,
     edit: fn(&mut State) -> &mut TextEdit,
 ) -> El {
-    let t = tok::theme(true);
-    const FIELD_HEIGHT: f32 = 40.0;
+    let t = opencode(true);
     let input = text_input(data, rune::tok::TextStyle::new(14.0, 400.0).lh(20.0))
         .single_line()
         .align_y(rune::Align::Center)
@@ -436,62 +757,65 @@ fn field(
         .color(t.text)
         .grow(1.)
         .shrink()
-        .h(FIELD_HEIGHT)
-        .px(12.)
-        .radius(7.)
-        .fill(t.card)
-        .border(1., t.card_border)
-        .focus_ring(2., 2., tok::accent(0, true))
         .on_edit(edit)
         .on_submit(|s: &mut State, _| s.submit());
-    let mut control = row().w_full().gap(6.).child(input);
-    if key == "auth/password" || key == "auth/confirm-password" {
+    let mut control = row().w_full().gap(6.).child(controls::field(&t, input));
+    if matches!(
+        key,
+        "auth/password"
+            | "auth/confirm-password"
+            | "security/current"
+            | "security/new"
+            | "security/confirm"
+    ) {
         let revealed = data.is_revealed();
         let glyph = if revealed { &EYE_OFF } else { &EYE };
         let action = match (key, revealed) {
-            ("auth/confirm-password", true) => "Hide password confirmation",
-            ("auth/confirm-password", false) => "Show password confirmation",
+            ("auth/confirm-password" | "security/confirm", true) => "Hide password confirmation",
+            ("auth/confirm-password" | "security/confirm", false) => "Show password confirmation",
+            ("security/current", true) => "Hide current password",
+            ("security/current", false) => "Show current password",
+            ("security/new", true) => "Hide new password",
+            ("security/new", false) => "Show new password",
             (_, true) => "Hide password",
             (_, false) => "Show password",
         };
         control = control.child(
-            row()
+            controls::icon_button(&t, action, rune::icon(glyph, 18.).color(t.muted))
                 .key(format!("{key}/visibility"))
-                .role("button")
-                .label(action)
-                .focusable(true)
-                .focus_ring(2., 2., tok::accent(0, true))
-                .size(FIELD_HEIGHT, FIELD_HEIGHT)
-                .center()
-                .radius(7.)
-                .fill(t.card)
-                .border(1., t.card_border)
-                .cursor(rune::Cursor::Pointer)
                 .on_press(move |s: &mut State| {
                     let field = edit(s);
                     field.set_revealed(!field.is_revealed());
-                })
-                .child(rune::icon(glyph, 18.).color(t.text_secondary)),
+                }),
         );
     }
     col()
+        .key(format!("{key}/field"))
         .gap(6.)
         .child(text(label).font(type_::LABEL).color(t.text))
         .child(control)
 }
 fn view(s: &State, _: &mut Cx<State>) -> El {
-    let t = tok::theme(true);
-    let root = col().w_full().h_full().fill(t.bg);
+    let t = opencode(true);
+    let root = col().w_full().h_full().fill(t.background);
     if let Screen::SignedIn(account) = &s.screen {
         return root.child(shell(s, account));
     }
-    let mut panel = col().w(360.).gap(12.);
+    let mut panel = col()
+        .key("auth/panel")
+        .w(360.)
+        .shrink()
+        .gap(12.)
+        .padding(16.)
+        .radius(controls::PANEL_RADIUS)
+        .fill(t.background)
+        .border(1., t.border);
     let screen = match &s.screen {
         Screen::Starting => panel.child(title("Starting Thread")),
-        Screen::Busy(stage) => panel.child(title(match stage { Pending::Initialize => "Checking saved credentials", Pending::Restore => "Restoring session", Pending::Register => "Creating account", Pending::SignIn => "Signing in", Pending::Sessions => "Checking sessions", Pending::SignOut => "Ending session" })),
+        Screen::Busy(stage) => panel.child(title(match stage { Pending::Initialize => "Checking saved credentials", Pending::Restore => "Restoring session", Pending::Register => "Creating account", Pending::SignIn => "Signing in", Pending::ProfileLoad => "Loading profile", Pending::ProfileSave => "Saving profile", Pending::Workspaces => "Contacting workspaces", Pending::Boards => "Contacting boards", Pending::PasswordChange => "Changing password", Pending::Sessions => "Checking sessions", Pending::SignOut => "Ending session" })),
         Screen::RestoreFailed => panel.child(title("Could not restore session")).child(note("Retry to keep your saved credential. Removing it here does not revoke the remote session.")).child(button("auth/retry", "Retry", true, |s| s.restore(false))).child(button("auth/forget", "Remove saved session", false, State::forget)).child(button("auth/login", "Back to sign in", false, |s| s.screen = Screen::SignedOut)),
         Screen::StorageFailed => panel.child(title("Keyring unavailable")).child(note("Unlock your system keyring to restore a session, or sign in again.")).child(button("auth/retry", "Retry", true, |s| s.restore(false))).child(button("auth/login", "Back to sign in", false, |s| s.screen = Screen::SignedOut)),
-        Screen::SaveFailed(_) => panel.child(title("Session could not be saved")).child(note("Your keyring did not accept the credential. A memory-only session ends when Thread closes.")).child(button("auth/memory", "Continue in memory", true, |s| { if let Screen::SaveFailed(account) = std::mem::replace(&mut s.screen, Screen::SignedOut) { s.page = Page::Home; s.notice = ""; s.sessions = None; s.screen = Screen::SignedIn(account); } })).child(button("auth/cancel", "Revoke and return", false, |s| s.action(None))),
+        Screen::SaveFailed(_) => panel.child(title("Session could not be saved")).child(note("Your keyring did not accept the credential. A memory-only session ends when Thread closes.")).child(button("auth/memory", "Continue in memory", true, |s| { if let Screen::SaveFailed(account) = std::mem::replace(&mut s.screen, Screen::SignedOut) { s.page = Page::Home; s.notice = ""; s.sessions = None; s.screen = Screen::SignedIn(account); s.workspace_fetch(Target::Home(0)); } })).child(button("auth/cancel", "Revoke and return", false, |s| s.action(None))),
         Screen::SignedOut => {
             panel = panel.child(title(if s.register { "Create account" } else { "Sign in" }));
             if s.register { panel = panel.child(field("auth/name", "Display name", &s.name, |s| &mut s.name)); }
@@ -499,49 +823,77 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
             if s.register { panel = panel.child(field("auth/confirm-password", "Confirm password", &s.confirm_password, |s| &mut s.confirm_password)); }
             panel.child(button("auth/submit", if s.register { "Create account" } else { "Sign in" }, true, State::submit))
                 .child(button("auth/switch", if s.register { "Back to sign in" } else { "Create an account" }, false, |s| { s.wipe(); s.notice = ""; s.register = !s.register; }))
-                .child(note(s.notice))
+                .child(note(s.notice).wrap().key("auth/notice"))
         }
         Screen::SignedIn(_) => unreachable!(),
     };
     root.center().child(screen)
 }
 fn shell(s: &State, account: &Account) -> El {
-    let t = tok::theme(true);
+    let t = opencode(true);
     let user = &account.user;
     let sidebar = col()
         .w(190.)
         .h_full()
-        .padding(16.)
-        .gap(9.)
-        .fill(t.card)
+        .padding(controls::SHELL_INSET)
+        .gap(4.)
         .child(title("Thread"))
-        .child(button("nav/home", "Home", s.page == Page::Home, |s| {
-            s.page = Page::Home;
-            s.confirm = None;
-        }))
-        .child(button(
-            "nav/settings",
-            "Settings",
-            s.page == Page::Settings,
-            |s| {
-                s.page = Page::Settings;
-                s.confirm = None;
-            },
+        .child(nav_button(
+            "nav/home",
+            "Home",
+            s.page == Page::Home && matches!(s.workspaces.panel, workspaces::Panel::Home(_)),
+            |s| s.workspace_fetch(Target::Home(0)),
         ))
-        .child(button(
+        .child(boards::sidebar(s))
+        .child(workspaces::sidebar(s).grow(1.).shrink())
+        .child(note("Settings"))
+        .child(nav_button(
+            "nav/settings",
+            "Profile",
+            s.page == Page::Settings,
+            State::open_profile,
+        ))
+        .child(nav_button(
+            "nav/security",
+            "Security",
+            s.page == Page::Security,
+            |s| s.navigate(Page::Security),
+        ))
+        .child(nav_button(
             "nav/sessions",
             "Sessions",
             s.page == Page::Sessions,
             State::list,
         ))
-        .child(el().grow(1.))
-        .child(note(&user.display_name))
-        .child(button("nav/logout", "Sign out", false, |s| s.action(None)));
+        .child(
+            row()
+                .gap(8.)
+                .center_y()
+                .child(avatar(&user.display_name))
+                .child(note(&user.display_name).truncate()),
+        )
+        .child(nav_button("nav/logout", "Sign out", false, |s| {
+            s.action(None)
+        }));
     let mut content = col()
+        .key(if s.confirm.is_some() {
+            "shell/confirmation"
+        } else {
+            match s.page {
+                Page::Home => "shell/home",
+                Page::Boards => "shell/boards",
+                Page::Settings => "shell/profile",
+                Page::Security => "shell/security",
+                Page::Sessions => "shell/sessions",
+            }
+        })
         .grow(1.)
         .h_full()
-        .padding(24.)
+        .padding(16.)
         .gap(12.)
+        .radius(controls::PANEL_RADIUS)
+        .fill(t.background)
+        .border(1., t.border)
         .scroll(ScrollSpec {
             stick_bottom: false,
         });
@@ -550,34 +902,34 @@ fn shell(s: &State, account: &Account) -> El {
             Confirm::All => "Sign out all sessions?",
             Confirm::Revoke(..) => "Revoke this session?",
             Confirm::Local => "Sign out on this device only?",
+            Confirm::PasswordChange => "Change password and sign out everywhere?",
         }));
         if matches!(action, Confirm::Local) {
             content = content.child(note("The remote session may remain valid."));
+        }
+        if matches!(action, Confirm::PasswordChange) {
+            content = content.child(note("Every session, including this one, will end. You will need your new password to sign in again.").wrap());
         }
         let action = action.clone();
         content = content.child(
             row()
                 .gap(8.)
                 .child(button("confirm/yes", "Confirm", true, move |s| {
-                    s.action(Some(action.clone()))
+                    if matches!(action, Confirm::PasswordChange) {
+                        s.change_password();
+                    } else {
+                        s.action(Some(action.clone()));
+                    }
                 }))
                 .child(button("confirm/no", "Cancel", false, |s| s.confirm = None)),
         );
-        return row().w_full().h_full().child(sidebar).child(content);
+        return shell_layout(sidebar, content);
     }
     content = match s.page {
-        Page::Home => content
-            .child(title("Home"))
-            .child(note(&format!("Welcome, {}", user.display_name)))
-            .child(note("Workspace features are not available yet.")),
-        Page::Settings => content
-            .child(title("Settings"))
-            .child(account_profile(user))
-            .child(note(if account.saved {
-                "Session saved in your system keyring."
-            } else {
-                "Memory-only session."
-            })),
+        Page::Home => content.child(workspaces::view(s, &user.id)),
+        Page::Boards => content.child(boards::view(s)),
+        Page::Settings => content.child(account_profile(s, user)),
+        Page::Security => content.child(security_settings(s)),
         Page::Sessions => {
             let mut list = content
                 .child(title("Sessions"))
@@ -612,8 +964,8 @@ fn shell(s: &State, account: &Account) -> El {
                         col()
                             .gap(5.)
                             .padding(10.)
-                            .radius(7.)
-                            .fill(t.card)
+                            .radius(controls::PANEL_RADIUS)
+                            .fill(t.layer)
                             .child(note(if current {
                                 "Current session"
                             } else {
@@ -640,30 +992,136 @@ fn shell(s: &State, account: &Account) -> El {
         }));
     }
     if !s.notice.is_empty() {
-        content = content.child(note(s.notice));
+        content = content.child(note(s.notice).wrap().key("shell/notice"));
     }
-    row().w_full().h_full().child(sidebar).child(content)
+    shell_layout(sidebar, content)
 }
 
-fn account_profile(user: &User) -> El {
-    col()
+fn shell_layout(sidebar: El, content: El) -> El {
+    row()
+        .key("shell")
+        .w_full()
+        .h_full()
+        .padding(controls::SHELL_INSET)
+        .gap(controls::SHELL_INSET)
+        .fill(opencode(true).layer)
+        .child(sidebar)
+        .child(content)
+}
+
+pub(super) fn avatar(name: &str) -> El {
+    let t = opencode(true);
+    let initials: String = name
+        .split_whitespace()
+        .filter_map(|word| word.chars().next())
+        .take(2)
+        .flat_map(char::to_uppercase)
+        .collect();
+    row()
+        .size(32., 32.)
+        .radius(16.)
+        .center()
+        .fill(t.accent)
+        .child(text(initials).font(type_::LABEL).color(t.on_accent))
+}
+
+fn account_profile(s: &State, user: &User) -> El {
+    let valid = s.profile_valid(user);
+    let mut panel = col()
         .key("profile/account")
-        .gap(8.)
-        .child(title("Account"))
-        .child(note(&format!("Display name: {}", user.display_name)))
-        .child(note(&format!("Email: {}", user.email)))
+        .gap(12.)
+        .child(title("My profile"))
+        .child(note("Manage your personal information."))
+        .child(
+            row()
+                .gap(8.)
+                .center_y()
+                .child(avatar(&user.display_name))
+                .child(title(&user.display_name).truncate()),
+        )
+        .child(field(
+            "profile/display-name",
+            "Display name",
+            &s.profile_name,
+            |s| &mut s.profile_name,
+        ))
+        .child(title("Email address"))
+        .child(note(&user.email).wrap_anywhere())
         .child(note(if user.email_verified {
-            "Email verified"
+            "Email verified. Email changes aren’t available yet."
         } else {
-            "Email not verified"
-        }))
+            "Email not verified. Email changes aren’t available yet."
+        }));
+    if !valid && s.profile_name.text.trim() != user.display_name {
+        panel = panel.child(
+            note("Enter 1–80 characters, without control characters.").key("profile/validation"),
+        );
+    }
+    panel
+        .child(controls::enabled(
+            button("profile/save", "Save changes", true, State::save_profile),
+            valid,
+        ))
+        .child(title("Account information"))
         .child(note(&format!(
-            "Account created: {}",
+            "Member since {}",
             user.created_at
                 .split('T')
                 .next()
                 .unwrap_or(&user.created_at)
         )))
+}
+
+fn security_settings(s: &State) -> El {
+    let panel = col()
+        .key("security/settings")
+        .gap(12.)
+        .child(title("Security"))
+        .child(note(
+            "Changing your password signs you out of all sessions.",
+        ));
+    if s.password_uncertain {
+        return panel.child(note("The result is unknown. Sign out locally and try the new password before attempting another change.")).child(button(
+            "security/sign-out-local",
+            "Sign out on this device",
+            true,
+            |s| s.confirm = Some(Confirm::Local),
+        ));
+    }
+    panel
+        .child(field(
+            "security/current",
+            "Current password",
+            &s.current_password,
+            |s| &mut s.current_password,
+        ))
+        .child(field("security/new", "New password", &s.password, |s| {
+            &mut s.password
+        }))
+        .child(field(
+            "security/confirm",
+            "Confirm new password",
+            &s.confirm_password,
+            |s| &mut s.confirm_password,
+        ))
+        .child(note(
+            "Use 15–128 characters and choose a different password.",
+        ))
+        .child(note(
+            if !s.confirm_password.text.is_empty() && s.password.text != s.confirm_password.text {
+                "New passwords do not match."
+            } else {
+                ""
+            },
+        ))
+        .child(controls::enabled(
+            button("security/change", "Change password", true, |s| {
+                if s.password_valid() {
+                    s.confirm = Some(Confirm::PasswordChange);
+                }
+            }),
+            s.password_valid(),
+        ))
 }
 
 #[cfg(test)]
@@ -693,7 +1151,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_opens_the_account_profile_at_minimum_window_size() {
+    fn profile_renders_at_minimum_window_size() {
         let mut state = state();
         state.screen = Screen::SignedIn(Account {
             token: Token::new("A".repeat(43)).unwrap(),
@@ -717,12 +1175,203 @@ mod tests {
         );
         rt.frame(0.0);
         assert!(rt.find("profile/account").is_none());
-        let (x, y) = rt.find("nav/settings").unwrap();
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
+        rt.state.navigate(Page::Settings);
+        rt.state.profile_name.text = "Profile Fixture".into();
+        rt.invalidate();
         rt.frame(0.016);
         assert!(rt.find("profile/account").is_some());
-        assert!(rt.state.page == Page::Settings);
+        assert!(rt.find("profile/display-name").is_some());
+        assert!(!rt.state.profile_valid(match &rt.state.screen {
+            Screen::SignedIn(a) => &a.user,
+            _ => unreachable!(),
+        }));
+    }
+
+    #[test]
+    fn password_icon_toggles_the_real_field() {
+        let mut state = state();
+        state.screen = Screen::SignedOut;
+        let mut rt = rune::Runtime::new(
+            state,
+            view,
+            (620., 560.),
+            rune::Env {
+                system_dark: true,
+                scale: 1.,
+            },
+        );
+        rt.frame(0.0);
+        for revealed in [true, false] {
+            let (x, y) = rt.find("auth/password/visibility").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.016);
+            assert_eq!(rt.state.password.is_revealed(), revealed);
+        }
+    }
+
+    #[test]
+    fn password_change_requires_confirmation_and_reports_keyring_cleanup_failure() {
+        let mut s = state();
+        s.navigate(Page::Security);
+        s.current_password.text = "previous fixture password".into();
+        s.password.text = "replacement fixture password".into();
+        s.confirm_password.text.clone_from(&s.password.text);
+        assert!(s.password_valid());
+        s.change_password();
+        assert!(!s.result.is_busy());
+        s.apply_result(Done::PasswordChanged(true));
+        assert!(matches!(s.screen, Screen::SignedOut));
+        assert!(s.current_password.text.is_empty() && s.password.text.is_empty());
+        assert!(s.notice.contains("could not be removed"));
+    }
+
+    #[test]
+    fn failed_profile_save_preserves_draft_and_unknown_password_outcome_blocks_resubmission() {
+        let mut s = state();
+        let fixture = || Account {
+            token: Token::new("A".repeat(43)).unwrap(),
+            saved: false,
+            user: User {
+                id: "fixture".into(),
+                email: "fixture@example.test".into(),
+                display_name: "Original".into(),
+                email_verified: false,
+                created_at: "2026-12-29T12:00:00Z".into(),
+            },
+        };
+        s.navigate(Page::Settings);
+        s.profile_name.text = "Unsaved draft".into();
+        s.apply_result(Done::Profile(fixture(), Err(Error::Network), true));
+        assert_eq!(s.profile_name.text, "Unsaved draft");
+        assert!(matches!(&s.screen, Screen::SignedIn(a) if a.user.display_name == "Original"));
+
+        s.navigate(Page::Security);
+        s.apply_result(Done::PasswordFailed(fixture(), Error::Timeout));
+        s.current_password.text = "current fixture password".into();
+        s.password.text = "replacement fixture password".into();
+        s.confirm_password.text.clone_from(&s.password.text);
+        s.confirm = Some(Confirm::PasswordChange);
+        s.change_password();
+        assert!(s.password_uncertain && !s.result.is_busy());
+        assert!(s.notice.contains("could not confirm"));
+    }
+
+    #[test]
+    fn workspace_requests_are_single_flight_and_access_loss_clears_selection() {
+        use crate::workspaces::{Data, Panel};
+        use thread_desktop::api::workspaces::{Role, Workspace};
+        let mut s = state();
+        let account = || Account {
+            token: Token::new("A".repeat(43)).unwrap(),
+            saved: false,
+            user: User {
+                id: "fixture".into(),
+                email: "fixture@example.test".into(),
+                display_name: "Fixture".into(),
+                email_verified: false,
+                created_at: String::new(),
+            },
+        };
+        let workspace = |id: &str| Workspace {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            description: None,
+            role: Role::Owner,
+            member_count: 1,
+        };
+        s.workspaces
+            .apply(Data::Detail(workspace("previous"), Vec::new()), None);
+        s.screen = Screen::Busy(Pending::Workspaces);
+        s.workspace_fetch(Target::Detail("third".into()));
+        assert!(!s.result.is_busy());
+        let result = |data| {
+            Done::Workspace(
+                account(),
+                Box::new(Update {
+                    data,
+                    refreshed: None,
+                    saved: false,
+                    notice: "",
+                }),
+                Vec::new(),
+            )
+        };
+        s.apply_result(result(Ok(Data::Detail(workspace("next"), Vec::new()))));
+        assert_eq!(s.workspaces.active.as_ref().unwrap().id, "next");
+        s.apply_result(result(Err(Error::Network)));
+        assert_eq!(s.workspaces.active.as_ref().unwrap().id, "next");
+        s.apply_result(result(Err(Error::Problem(404))));
+        assert!(s.workspaces.active.is_none() && matches!(s.workspaces.panel, Panel::Home(0)));
+        s.workspaces
+            .apply(Data::Detail(workspace("private"), Vec::new()), None);
+        s.apply_result(Done::SignedOut(false));
+        assert!(s.workspaces.active.is_none() && s.workspaces.list.is_empty());
+    }
+
+    #[test]
+    fn board_navigation_is_single_flight_and_revocation_drops_the_canvas() {
+        use crate::boards::{Panel, Target};
+        use thread_desktop::api::boards::{Background, Visibility};
+        let mut s = state();
+        let account = || Account {
+            token: Token::new("A".repeat(43)).unwrap(),
+            saved: false,
+            user: User {
+                id: "fixture".into(),
+                email: "fixture@example.test".into(),
+                display_name: "Fixture".into(),
+                email_verified: false,
+                created_at: String::new(),
+            },
+        };
+        let space = Workspace {
+            id: "workspace".into(),
+            name: "Workspace".into(),
+            description: None,
+            role: thread_desktop::api::workspaces::Role::Member,
+            member_count: 1,
+        };
+        let board = |id: &str| Board {
+            id: id.into(),
+            workspace_id: space.id.clone(),
+            name: id.into(),
+            description: None,
+            visibility: Visibility::Private,
+            background_color: Background::Slate,
+            archived_at: None,
+            can_manage: true,
+            admin_count: 1,
+            can_lifecycle: true,
+            starred: true,
+        };
+        let result = |panel, clear| {
+            Done::Board(
+                account(),
+                Box::new(boards::Update {
+                    panel,
+                    stars: None,
+                    clear,
+                    notice: "",
+                }),
+            )
+        };
+        s.navigate(Page::Boards);
+        s.boards.apply(Panel::Canvas(space.clone(), board("old")));
+        s.screen = Screen::Busy(Pending::Boards);
+        s.board_fetch(Target::Open("superseding".into()), None);
+        assert!(!s.result.is_busy());
+        s.apply_result(result(
+            Ok(Panel::Canvas(space.clone(), board("current"))),
+            false,
+        ));
+        s.apply_result(result(Err(Error::Network), false));
+        assert!(matches!(&s.boards.panel, Panel::Canvas(_, b) if b.id == "current"));
+        s.apply_result(result(Err(Error::Problem(404)), true));
+        assert!(matches!(s.boards.panel, Panel::None) && s.page == Page::Home);
+        s.boards.stars.push(board("review"));
+        s.apply_result(Done::SignedOut(false));
+        assert!(s.boards.stars.is_empty());
     }
 
     #[test]

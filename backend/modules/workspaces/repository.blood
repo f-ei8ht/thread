@@ -1,0 +1,146 @@
+namespace backend.workspaces
+
+priv struct Outcome {
+    priv status: u16,
+    priv body: str = "",
+}
+
+priv fn status(code: u16) -> Outcome { Outcome { status: code } }
+
+priv fn workspace(actor: str, id: str, code: u16) -> Outcome needs { sql.Db } fails { sql.Error } {
+    let body = sql.scalar_opt<str>("""
+        SELECT json_build_object('id', w.id, 'name', w.name, 'description', w.description,
+            'created_at', w.created_at, 'updated_at', w.updated_at, 'role', m.role, 'member_count',
+            (SELECT count(*) FROM thread.workspace_members WHERE workspace_id = w.id))::text
+        FROM thread.workspaces w JOIN thread.workspace_members m ON m.workspace_id = w.id
+        WHERE w.id = $1 AND m.user_id = $2
+        """, [sql.text(id), sql.text(actor)])?
+    let .Some(value) = body else { return status(404) }
+    Outcome { status: code, body: value }
+}
+
+priv fn workspace_list(actor: str, offset: u64) -> Outcome needs { sql.Db } fails { sql.Error } {
+    let body = sql.scalar<str>("""
+        SELECT json_build_object('workspaces', coalesce(json_agg(q), '[]'::json))::text FROM (
+            SELECT w.id, w.name, w.description, w.created_at, w.updated_at, m.role,
+                (SELECT count(*) FROM thread.workspace_members WHERE workspace_id = w.id) AS member_count
+            FROM thread.workspace_members m JOIN thread.workspaces w ON w.id = m.workspace_id
+            WHERE m.user_id = $1 ORDER BY w.created_at, w.id LIMIT 50 OFFSET $2
+        ) q
+        """, [sql.text(actor), sql.int(offset.to_i64())])?
+    Outcome { status: 200, body }
+}
+
+priv fn create_workspace(actor: str, name: str, description: Option<str>) -> Outcome needs { sql.Db } fails { sql.Error } {
+    sql.tx() { mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            let id = sql.scalar<str>("INSERT INTO thread.workspaces(name, description) VALUES ($1, $2) RETURNING id", [sql.text(name), nullable(description)])?
+            let _ = sql.exec("INSERT INTO thread.workspace_members(workspace_id, user_id, role) VALUES ($1, $2, 'owner')", [sql.text(id), sql.text(actor)])?
+            workspace(actor, id, 201)?
+        }
+    }?
+}
+
+priv fn nullable(value: Option<str>) -> sql.Val {
+    match value { .Some(text) => sql.text(text), .None => sql.null() }
+}
+
+pub fn role_of(id: str, actor: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql.scalar_opt<str>("SELECT role FROM thread.workspace_members WHERE workspace_id = $1 AND user_id = $2", [sql.text(id), sql.text(actor)])?
+}
+
+priv fn can_grant(actor_role: str, requested: str) -> bool {
+    (actor_role == "owner" && grantable(requested)) || (actor_role == "admin" && requested == "member")
+}
+
+pub fn lock_workspace(id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.scalar<bool>("SELECT EXISTS (SELECT 1 FROM thread.workspaces WHERE id = $1 FOR UPDATE)", [sql.text(id)])?
+}
+
+priv fn member_list(id: str, actor: str, options: MemberList) -> Outcome needs { sql.Db } fails { sql.Error } {
+    if options.eligible_board is .Some(board) {
+        let permission = backend.boards.member_picker_status(id, actor, board)?
+        if permission != 200 { return status(permission) }
+    }
+    let body = sql.scalar<str>("""
+        SELECT json_build_object('members', coalesce(json_agg(q), '[]'::json))::text FROM (
+            SELECT m.user_id, u.display_name, m.role, m.joined_at
+            FROM thread.workspace_members m JOIN thread.users u ON u.id = m.user_id
+            WHERE m.workspace_id = $1 AND ($3::uuid IS NULL OR NOT EXISTS (
+                SELECT 1 FROM thread.board_members bm WHERE bm.board_id = $3 AND bm.user_id = m.user_id
+            )) ORDER BY m.joined_at, m.user_id LIMIT 50 OFFSET $2
+        ) q
+        """, [sql.text(id), sql.int(options.offset.to_i64()), nullable(options.eligible_board)])?
+    Outcome { status: 200, body }
+}
+
+priv fn member_change(id: str, actor: str, role: str, action: Action) -> Outcome needs { sql.Db } fails { sql.Error } {
+    if action is .Leave {
+        if role == "owner" { return status(403) }
+        if last_board_admin(id, actor)? { return status(409) }
+        let _ = sql.exec("DELETE FROM thread.workspace_members WHERE workspace_id = $1 AND user_id = $2", [sql.text(id), sql.text(actor)])?
+        return status(204)
+    }
+    if role == "member" { return status(403) }
+    let target = match action { .SetRole(input) => input.user_id.clone(), .Remove(user_id) => user_id.clone(), .Transfer(user_id) => user_id.clone(), _ => return status(500) }
+    if !(action is .Remove(_)) && role != "owner" { return status(403) }
+    let .Some(target_role) = role_of(id, target)? else { return status(404) }
+    if target_role == "owner" { return status(403) }
+    if action is .Remove(_) {
+        if !can_grant(role, target_role) { return status(403) }
+        if last_board_admin(id, target)? { return status(409) }
+        let _ = sql.exec("DELETE FROM thread.workspace_members WHERE workspace_id = $1 AND user_id = $2", [sql.text(id), sql.text(target)])?
+    } else if action is .SetRole(input) {
+        let _ = sql.exec("UPDATE thread.workspace_members SET role = $3 WHERE workspace_id = $1 AND user_id = $2", [sql.text(id), sql.text(target), sql.text(input.role)])?
+    } else {
+        let _ = sql.exec("UPDATE thread.workspace_members SET role = 'admin' WHERE workspace_id = $1 AND user_id = $2", [sql.text(id), sql.text(actor)])?
+        let _ = sql.exec("UPDATE thread.workspace_members SET role = 'owner' WHERE workspace_id = $1 AND user_id = $2", [sql.text(id), sql.text(target)])?
+    }
+    status(204)
+}
+
+priv fn last_board_admin(workspace: str, user: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.scalar<bool>("""
+        SELECT EXISTS (SELECT 1 FROM thread.board_members m
+            WHERE m.workspace_id = $1 AND m.user_id = $2 AND m.role = 'admin'
+            AND NOT EXISTS (SELECT 1 FROM thread.board_members other
+                WHERE other.board_id = m.board_id AND other.role = 'admin' AND other.user_id <> m.user_id))
+        """, [sql.text(workspace), sql.text(user)])?
+}
+
+priv fn workspace_operation(id: str, actor: str, action: Action) -> Outcome needs { sql.Db } fails { sql.Error } {
+    sql.tx() { mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            // Check before locking too, so outsiders cannot contend for workspace locks.
+            if role_of(id, actor)?.is_none() || !lock_workspace(id)? { return status(404) }
+            let .Some(role) = role_of(id, actor)? else { return status(404) }
+            match action {
+                .Members(options) => member_list(id, actor, options)?,
+                .Update(input) => {
+                    if role == "member" { return status(403) }
+                    let _ = sql.exec("""
+                        UPDATE thread.workspaces SET name = coalesce($2, name),
+                            description = CASE WHEN $3 THEN $4 ELSE description END,
+                            updated_at = statement_timestamp() WHERE id = $1
+                        """, [sql.text(id), nullable(input.name), sql.bool(input.set_description), nullable(input.description)])?
+                    workspace(actor, id, 200)?
+                },
+                .Delete => {
+                    if role != "owner" { return status(403) }
+                    let _ = sql.exec("DELETE FROM thread.workspaces WHERE id = $1", [sql.text(id)])?
+                    status(204)
+                },
+                .SetRole(_) | .Remove(_) | .Leave | .Transfer(_) => member_change(id, actor, role, action)?,
+                .Invitations(offset) => {
+                    if role == "member" { return status(403) }
+                    outbound(id, role, offset)?
+                },
+                .Invite(input) => {
+                    if !can_grant(role, input.role) { return status(403) }
+                    invite(id, actor, input)?
+                },
+                .Revoke(target) => revoke_invitation(id, role, target)?,
+            }
+        }
+    }?
+}

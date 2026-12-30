@@ -1,5 +1,6 @@
-use rune::tok::{self, TextStyle, motion, type_};
-use rune::{AppSpec, Cx, El, col, el, row, text};
+use crate::{controls, theme::opencode};
+use rune::tok::{TextStyle, type_};
+use rune::{AppSpec, Cx, El, col, row, text};
 
 const WINDOW_SIZE: (f32, f32) = (640.0, 420.0);
 const APPEARANCE_SWITCH: &str = "home/appearance-switch";
@@ -77,31 +78,10 @@ pub(super) fn development_app() -> Result<rune::App<State>, thread_desktop::conf
 }
 
 fn view(state: &State, _: &mut Cx<State>) -> El {
-    let theme = tok::theme(state.dark);
-    let knob = el()
-        .key("home/appearance-knob")
-        .size(20.0, 20.0)
-        .radius(10.0)
-        .fill(theme.knob)
-        .absolute(if state.dark { 22.0 } else { 2.0 }, 2.0);
-    let switch = el()
+    let theme = opencode(state.dark);
+    let switch = controls::appearance_switch(&theme, state.dark)
         .key(APPEARANCE_SWITCH)
-        .role("switch")
-        .label("Dark appearance")
-        .checked(state.dark)
-        .focusable(true)
-        .focus_ring(2.0, 2.0, tok::accent(0, state.dark))
-        .size(44.0, 24.0)
-        .radius(12.0)
-        .fill(if state.dark {
-            tok::accent(0, true)
-        } else {
-            theme.control_off
-        })
-        .motion(motion::SNAPPY)
-        .cursor(rune::Cursor::Pointer)
-        .on_press(|state: &mut State| state.dark = !state.dark)
-        .child(knob);
+        .on_press(|state: &mut State| state.dark = !state.dark);
 
     let home = col()
         .key("home")
@@ -109,7 +89,7 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         .h_full()
         .center()
         .gap(24.0)
-        .fill(theme.bg)
+        .fill(theme.background)
         .child(
             col()
                 .center()
@@ -119,11 +99,7 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                         .font(TextStyle::new(34.0, 600.0))
                         .color(theme.text),
                 )
-                .child(
-                    text("Desktop client")
-                        .font(type_::BODY)
-                        .color(theme.text_secondary),
-                ),
+                .child(text("Desktop client").font(type_::BODY).color(theme.muted)),
         )
         .child(
             row()
@@ -144,22 +120,10 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
             Connection::Failed(_) => "Unexpected response. Retry",
         };
         return home.child(
-            row()
+            controls::button(&theme, label, controls::ButtonStyle::Neutral)
                 .key("home/check-backend")
-                .role("button")
-                .label(label)
-                .focusable(true)
                 .disabled(state.connection == Connection::Loading)
-                .focus_ring(2.0, 2.0, tok::accent(0, state.dark))
-                .h(32.0)
-                .px(14.0)
-                .center()
-                .radius(8.0)
-                .fill(theme.card)
-                .border(1.0, theme.card_border)
-                .cursor(rune::Cursor::Pointer)
-                .on_press(State::check_backend)
-                .child(text(label).font(type_::LABEL).color(theme.text)),
+                .on_press(State::check_backend),
         );
     }
     home

@@ -88,9 +88,27 @@ Leave `THREAD_BACKEND_URL` unset for these standalone checks. The final command 
 | 07.8 Session management | Single logout, revoking another session and logout-all exercised against Blood. |
 | 07.9 End-to-end | Closed for local Linux development based on scripted runs against Blood and the Linux keyring round trip. A native manual walkthrough, a real locked keyring, and a real deletion failure remain unverified follow-ups. |
 
-Phase 08 starts with the read-only account profile in Settings. It shows the display name, email, verification status and creation date from `/api/v1/users/me`. Profile editing and email verification are not implemented.
+## Phase 08: Profile and Security
+
+Open **Profile** to edit your display name, see your initials, and view your email, verification status and member-since date. A successful save updates the sidebar and Home. Open **Security** to change your password. Confirm before submitting; success signs you out everywhere and removes the local saved credential. If the result is unknown, sign out locally and try signing in with the new password before attempting another change. **Sessions** remains a separate page.
+
+The Linux headless check uses fake credentials and a disposable live backend. Run from `desktop/` after building the debug app. Set `THREAD_BACKEND_URL` to the disposable backend, using an origin not used by another Thread instance. Run `dbus-run-session -- python3 tests/headless/profile_security.py` for the memory-only path on a session bus without a secret service. To verify OS credential restore and deletion, run `THREAD_PHASE08_KEYRING=1 python3 tests/headless/profile_security.py` in an unlocked Linux desktop session with that origin unused. Captures are `target/phase08-profile.png`, `target/phase08-security.png`, and `target/phase08-changed.png`, with matching JSON trees. These exercise the Rune app, not native window input.
+
+Profile photos, email changes and verification, account deletion, and password recovery are deferred.
+
+## Phase 09: Workspaces
+
+**Home** shows the workspaces you belong to. Create a workspace explicitly or accept an invitation; registration does not create one. Use the sidebar to switch workspaces. Each workspace has an overview, members, and settings. Owners and admins manage invitations from Members; sign-in accounts see their incoming invitations separately. Use **Settings** inside a workspace to edit it, leave, or delete it as your role permits. Board access is managed inside the workspace. There are no lists or cards yet.
+
+For scripted workspace verification, build the debug app, set `THREAD_BACKEND_URL` to a disposable local backend, and run `dbus-run-session -- python3 tests/headless/workspaces.py` from `desktop/`. The replay uses fake accounts, real API requests, and the memory-only session path. PNGs and matching accessibility trees go to `target/phase09-*`. A headless replay is not a native desktop input check. For hands-on testing, launch `cargo run --locked` without Rune replay flags; `--window-script` suppresses real pointer input.
 
 Run `cargo test --locked --test credentials -- --ignored` in an unlocked Linux desktop session for the opt-in keyring round trip. The test uses synthetic credentials under two fixture origins and removes its entry when done.
+
+## Phase 10: Boards
+
+Open a workspace to browse active boards, create a board, or switch to the archive. New boards are private by default. Choose one of five built-in colors. The canvas offers navigation, stars and explicit membership; board admins can change settings or manage access. Workspace managers can use **Private board recovery** to archive, restore, or permanently delete an otherwise inaccessible board without seeing its name or content. Deletion requires archiving first. No lists or cards are created in this phase.
+
+To exercise the Rune board workflows, build the debug app and run `dbus-run-session -- python3 tests/headless/boards.py` against a disposable `THREAD_BACKEND_URL`. Screenshots and accessibility trees are saved to `target/phase10-*`. For manual native testing, launch without replay flags.
 
 ## Icons
 

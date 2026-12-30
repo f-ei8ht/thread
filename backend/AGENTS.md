@@ -9,6 +9,12 @@ Follow the repository-wide rules in [../AGENTS.md](../AGENTS.md), including the 
 - Keep native libsodium bindings in `security/`. Install the development package before native builds and tests. Use `observability/` for structured logs. Never log raw URLs, request bodies, authentication headers, credentials, password hashes, token digests, or raw database errors.
 - Run `blood --frozen test --skip-tag postgres` while editing. Run tests tagged `postgres` only against an isolated database, with `BLOOD_NO_VERDICT_CACHE=1`. Before handing off, run frozen check, lint, and both native build profiles. Keep the repeat-migration CI check strict: a rerun must report zero newly applied migrations. Do not expose the pre-alpha service publicly or enable Blood's unaudited TLS or cryptography for production. Read [SECURITY.md](SECURITY.md) before proposing authentication changes.
 
+- Preserve Phase 08's lock order: verify or hash outside transactions; session issuance and password replacement lock the user row before writing sessions. Recheck the verified hash before issuing a session. Keep these concurrency checks in the PostgreSQL suite.
+
+- Keep membership authoritative for workspace roles. Lock the workspace row before rechecking permissions and mutating membership or invitations. Do not weaken the one-owner index or deferred owner checks when adding workspace-scoped features.
+
+- Board writes must take the parent workspace lock before rechecking membership and board permissions. Keep private-board recovery separate from any content access and preserve the deferred board-admin invariant.
+
 ## Upstream references (v0.0.25)
 
 - [Release and toolchain downloads](https://github.com/anomalyco/blood/releases/tag/v0.0.25)
