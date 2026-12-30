@@ -13,6 +13,11 @@ Read [desktop/AGENTS.md](../../../desktop/AGENTS.md) and [desktop/ARCHITECTURE.m
 - Check Rust definitions in the pinned `crates/` first, then compiled examples starting with `examples/hello` or `examples/kit-gallery`, then generated API indexes and prose. Do not guess builder methods or mix APIs from different revisions.
 - Keep one URL and revision across all Rune crates. Do not add patches, select lean feature combinations, or install the separate Rune CLI unless the task needs it.
 
+## Choose desktop UI references
+
+- Thread uses the native `rune` runtime from [anomalyco/rune](https://github.com/anomalyco/rune) directly. Start with Thread's existing views for design and behavior. For new controls or layouts, check `examples/settings` for app composition and `examples/kit-gallery` for reusable widgets at Thread's pinned revision. Prefer a suitable existing Rune control over rebuilding it. Add `rune-kit` only when a specific component warrants it, and check that component's exports and features in the pinned manifests.
+- [OpenCode's Rune desktop client](https://github.com/anomalyco/opencode-rune) is a separate app. Use it as a reference for desktop interaction patterns such as sidebars, split panes, and keyboard navigation, not as a source of compatible API calls or dependency declarations. It has its own Rune pin. Verify any API in Thread's checkout before using it. The OpenCode theme, session UI, and JavaScript plugin runtime are not part of Thread's stack.
+
 ## Write and verify UI
 
 1. Start from the closest existing view. Keep stable scoped keys for interactive elements, and assign meaningful roles, names, focus behavior, and state. Keep blocking work off the UI thread.
