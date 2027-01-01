@@ -71,6 +71,12 @@ pub fn run()
             backend.observability.event(level, .Error, "database.startup_failed", "PostgreSQL startup probe failed")
             fail sql.Error.Connection
         }
+        let migrations = backend.migrations.versions()
+        let schema_version = migrations[migrations.len() - 1].version
+        if !backend.database.schema_current(schema_version) {
+            backend.observability.event(level, .Error, "database.schema_outdated", "Run thread-backend migrate before starting the server")
+            fail sql.Error.Usage
+        }
         let browser_origin = login_config.browser_origin.clone()
         let workspace_origin = browser_origin.clone()
         let board_origin = browser_origin.clone()
@@ -81,7 +87,7 @@ pub fn run()
             backend.users.UserRoutes(move browser_origin),
             backend.workspaces.WorkspaceRoutes(move workspace_origin),
             backend.boards.BoardRoutes(move board_origin),
-            backend.server.DatabaseReadiness(level),
+            backend.server.DatabaseReadiness(level, schema_version),
             backend.server.HttpPolicy(move cors),
             backend.server.RequestLog(level),
         } {

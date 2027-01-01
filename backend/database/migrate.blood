@@ -1,5 +1,26 @@
 namespace backend.database
 
+priv fn migrate_pending(migrations: [sql.Migration]) -> u64 needs { sql.Db } fails { sql.Error } {
+    let has_ledger = sql.scalar<bool>("SELECT to_regclass('public.schema_migrations') IS NOT NULL", [])?
+    if !has_ledger { return sql.migrate(migrations)? }
+    // Read applied entries explicitly: the pinned migrator can replay version 1 on a populated ledger.
+    let latest = sql.scalar<i64>("SELECT COALESCE(max(version), 0)::bigint FROM public.schema_migrations", [])?
+    let pending: Vec<sql.Migration> = Vec.new()
+    for migration in migrations {
+        let checksum = sql.scalar<str>(
+            "SELECT COALESCE((SELECT checksum FROM public.schema_migrations WHERE version = $1), '')",
+            [sql.int(migration.version)],
+        )?
+        if checksum.is_empty() {
+            if migration.version <= latest { fail sql.Error.Usage }
+            pending.push(migration.clone())
+        } else if checksum != sql.Migration.checksum(migration.up) {
+            fail sql.Error.MigrationMismatch { version: migration.version }
+        }
+    }
+    sql.migrate(pending.view_of())?
+}
+
 pub fn migrate(migrations: [sql.Migration]) -> u64 needs { sql.Db } fails { sql.Error } {
     // InTx keeps the transaction lock, ledger operations and nested migration savepoints
     // on the same physical connection, even when the pool has just one slot.
@@ -7,7 +28,7 @@ pub fn migrate(migrations: [sql.Migration]) -> u64 needs { sql.Db } fails { sql.
         provide { sql.InTx(tx.id()) } {
             let locked = sql.scalar<bool>("SELECT pg_try_advisory_xact_lock($1::integer, $2::integer)", [sql.int(1953002098), sql.int(1)])?
             if !locked { fail sql.Error.Busy }
-            sql.migrate(migrations)?
+            migrate_pending(migrations)?
         }
     }?
 }

@@ -3,3 +3,9 @@ namespace backend.database
 pub fn available() -> bool needs { sql.Db } {
     (sql.scalar<i64>("SELECT 1::bigint", []) ?? 0) == 1
 }
+
+pub fn schema_current(version: i64) -> bool needs { sql.Db } {
+    let has_ledger = sql.scalar<bool>("SELECT to_regclass('public.schema_migrations') IS NOT NULL", []) ?? false
+    if !has_ledger { return false }
+    sql.scalar<bool>("SELECT EXISTS (SELECT 1 FROM public.schema_migrations WHERE version = $1)", [sql.int(version)]) ?? false
+}

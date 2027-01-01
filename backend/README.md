@@ -24,7 +24,7 @@ Compose runs only PostgreSQL, using the pinned `postgres:19.0-trixie` image and 
 
 Run `docker compose -f compose.dev.yaml down` from the project root to stop and remove the container while retaining the volume. Adding `-v` deletes the data. Credentials in `.env` apply when PostgreSQL initializes a fresh volume, not when it opens an existing one. Do not attach an older PostgreSQL major version's volume to this setup.
 
-`blood run -- migrate` applies the `thread` schema, users and sessions tables. Apply migrations before using registration or login. If no migrations are pending, the command reports `Applied 0 migration(s)`.
+`blood run -- migrate` applies the registered schema migrations, including users, sessions, workspaces, and boards. The server refuses to start against an older schema, and `/readyz` checks both connectivity and the required migration version. If no migrations are pending, the command reports `Applied 0 migration(s)`.
 
 In another terminal:
 
@@ -61,7 +61,7 @@ curl -i http://127.0.0.1:8080/api/v1/auth/register \
   --data '{"email":"fixture@example.test","password":"local test fixture password","display_name":"Fixture"}'
 ```
 
-`201 Created` returns `id`, normalized `email`, trimmed `display_name`, `email_verified: false`, and UTC `created_at`. It does not return a password hash or issue a session. The password must contain 15 to 128 Unicode code points (up to 512 UTF-8 bytes), with no trimming, normalization, or truncation. Display names must be 1 to 80 characters after trimming, without control characters. Email addresses use an ASCII dot-atom local part and a DNS-style domain, with a 254-byte total limit. Both parts are lowercased for identity and uniqueness.
+`201 Created` returns `id`, normalized `email`, trimmed `display_name`, `email_verified: false`, and UTC `created_at`. It does not return a password hash or issue a session. The password must contain 8 to 128 Unicode code points (up to 512 UTF-8 bytes), with no trimming, normalization, or truncation. Display names must be 1 to 80 characters after trimming, without control characters. Email addresses use an ASCII dot-atom local part and a DNS-style domain, with a 254-byte total limit. Both parts are lowercased for identity and uniqueness.
 
 Errors use `application/problem+json`: `422` for invalid input, `409` for duplicate email, `429` with `Retry-After` for admission limits, `503` for unavailable dependencies, and `500` for unexpected failures.
 
@@ -104,7 +104,7 @@ Reading the profile does not update session activity or extend expiration.
 | `PATCH /api/v1/users/me` | `{"display_name":"Saif Ali Khan"}` | `200` with the same public profile as `GET`. Updates only the trimmed display name and `updated_at`. |
 | `POST /api/v1/auth/change-password` | `{"current_password":"…","new_password":"…"}` | `204` with no body. Revokes all the account's sessions, including the current session. Clears the browser cookie if applicable. |
 
-Both endpoints require one credential and `Content-Type: application/json`. They reject unsupported and duplicate fields, return `Cache-Control: no-store`, and do not opt into CORS. Cookie mutations require the origin and CSRF headers described below. Bearer requests need neither. Invalid bodies return `422`; a wrong current password or a rejected cookie mutation returns `403`. Password changes accept a new password of 15–128 characters different from the current one, and can return `429` with `Retry-After`. Other errors follow the protected request conventions above. After a successful change, sign in again. A lost response does not mean the change failed; do not retry automatically.
+Both endpoints require one credential and `Content-Type: application/json`. They reject unsupported and duplicate fields, return `Cache-Control: no-store`, and do not opt into CORS. Cookie mutations require the origin and CSRF headers described below. Bearer requests need neither. Invalid bodies return `422`; a wrong current password or a rejected cookie mutation returns `403`. Password changes accept a new password of 8 to 128 characters different from the current one, and can return `429` with `Retry-After`. Other errors follow the protected request conventions above. After a successful change, sign in again. A lost response does not mean the change failed; do not retry automatically.
 
 There are no Phase 08 migrations. Profile photos, email changes and verification, account deletion, and password recovery are deferred. Password recovery is required before public launch.
 
