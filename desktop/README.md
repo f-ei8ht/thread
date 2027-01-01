@@ -112,7 +112,21 @@ To exercise the Rune board workflows, build the debug app and run `dbus-run-sess
 
 ## Icons
 
-For a third-party icon pack such as Lucide, bundle only the SVGs you use in `desktop/assets/icons/` and include the pack's license. No font installation or web icon loader is needed. For simple monochrome glyphs, use the pack's SVG child markup in a `rune::Icon { name, view, body }` (match `view` to the square viewBox) and render it with `rune::icon(&ICON, 18.0).color(...)`. Use `currentColor` for tintable fills or strokes. Give icon-only buttons an accessible label. The password toggle uses Regular `eye` and `eye-slash` from [Phosphor Icons](https://github.com/phosphor-icons/core). Their SVG child markup and MIT license are bundled in `assets/icons/phosphor/`. `src/auth.rs` embeds the fragments with `include_str!` and renders them with `rune::icon`. See the pinned [Rune icon implementation](https://github.com/anomalyco/rune/blob/076336d798f29f4258988f2a9bd72dbf4d6f8373/crates/rune-text-types/src/icon/mod.rs).
+Thread’s app mark is drawn in `assets/icons/thread-mark.svg.inc`. Run `python3 assets/icons/app/build.py` with ImageMagick 7 to regenerate the standalone SVG, PNG master, Linux sizes, Windows ICO, and macOS ICNS. The native app loads the embedded 256 px PNG at startup.
+
+For Linux packaging, install `assets/icons/app/thread-desktop.desktop` into `share/applications` and each `linux/<size>.png` as `share/icons/hicolor/<size>x<size>/apps/thread-desktop.png`. Make `thread-desktop` available on the launcher’s `PATH`. Wayland compositors can look up the icon through the desktop entry matching the app ID. Use `thread.ico` for the packaged Windows executable and `thread.icns` for the macOS app bundle.
+
+Use [Phosphor Bold SVGs](https://github.com/phosphor-icons/core/tree/main/assets/bold) for UI glyphs. `rune::Icon` takes the raw SVG children, not the outer `<svg>` tag: use `view: 256.0`, keep `currentColor`, and tint through `rune::icon(&ICON, 18.0).color(...)`. Bundle only used glyphs and the MIT license in `assets/icons/phosphor/`. Give icon-only controls an accessible name and keyboard support.
+
+| Surface | Asset plan |
+| --- | --- |
+| Login and sign-up | Light Thread mark; Bold `eye` and `eye-slash`. Security settings retain the existing Regular pair until that screen is updated. |
+| Window, app menu, taskbar, and dock | Dark Thread mark only, with Linux PNG sizes, Windows ICO, and macOS ICNS generated from the same artwork. |
+| Sidebar | Add Bold `house`, `squares-four`, `kanban`, `star`, `user-circle`, `shield`, `devices`, and `sign-out` as the corresponding screens are updated. Keep visible labels. |
+| Workspace and board actions | Add Bold glyphs when a control needs one: `plus`, `arrow-left`, `arrow-clockwise`, `dots-three`, `archive`, and `user-plus`. Keep explicit labels for destructive actions. |
+| Workspace badges and tray | Prefer initial tiles for workspace badges. No tray icon is needed unless Thread adds a tray feature. |
+
+[OpenCode Rune desktop](https://github.com/anomalyco/opencode-rune/tree/dev/apps/desktop) separates platform app assets from UI artwork and uses separate project badges. Thread follows that separation, but uses raw Phosphor Bold SVGs instead of OpenCode’s icon font.
 
 ## Work on the client
 

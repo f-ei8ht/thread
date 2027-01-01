@@ -53,15 +53,44 @@ pub(crate) fn button(theme: &Palette, title: &str, style: ButtonStyle) -> El {
     control.child(text(title).font(type_::LABEL).color(ink).truncate())
 }
 
-pub(crate) fn icon_button(theme: &Palette, label: &'static str, icon: El) -> El {
-    chrome(row().role("button").label(label), theme)
-        .size(FIELD_HEIGHT, FIELD_HEIGHT)
+pub(crate) fn link_button(theme: &Palette, title: &'static str) -> El {
+    chrome(row().role("button").label(title), theme)
+        .h(BUTTON_HEIGHT)
+        .px(4.0)
         .center()
+        .hover_group_pointer()
+        .child(
+            el().a11y_hidden()
+                .child(text(title).font(type_::BODY).color(theme.focus))
+                .child(
+                    el().pin(Some(0.), None, Some(0.), Some(0.))
+                        .h(1.)
+                        .fill(theme.focus)
+                        .group_opacity(0., 1.),
+                ),
+        )
+}
+
+pub(crate) fn icon_button(theme: &Palette, label: &'static str, icon: El) -> El {
+    icon_control(theme, label)
         .fill(theme.button)
         .border(1.0, theme.border)
         .hover(theme.hover)
         .press(theme.pressed)
         .child(icon)
+}
+
+pub(crate) fn inset_icon_button(theme: &Palette, label: &'static str, icon: El) -> El {
+    icon_control(theme, label)
+        .hover(Color::srgba(0x7f7f7f1f))
+        .hover_group_pointer()
+        .child(icon.group_color(theme.text))
+}
+
+fn icon_control(theme: &Palette, label: &'static str) -> El {
+    chrome(row().role("button").label(label), theme)
+        .size(FIELD_HEIGHT, FIELD_HEIGHT)
+        .center()
 }
 
 pub(crate) fn field(theme: &Palette, input: El) -> El {

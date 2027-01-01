@@ -64,6 +64,7 @@ pub(super) struct State {
     result: Latest<Done>,
     screen: Screen,
     register: bool,
+    field_issue: Option<FieldIssue>,
     email: TextEdit,
     name: TextEdit,
     password: TextEdit,
@@ -85,6 +86,13 @@ impl Drop for State {
         self.confirm_password.text.zeroize();
         self.current_password.text.zeroize();
     }
+}
+
+type FieldIssue = (&'static str, &'static str);
+
+struct FieldFeedback {
+    submitted: Option<FieldIssue>,
+    current: Option<FieldIssue>,
 }
 
 enum Done {
@@ -110,7 +118,7 @@ fn unauthorized(error: Error) -> bool {
 }
 fn message(error: Error) -> &'static str {
     match error {
-        Error::Problem(401) | Error::Http(401) => "Email or password is incorrect.",
+        Error::Problem(401) | Error::Http(401) => "Incorrect email or password.",
         Error::Problem(409) | Error::Http(409) => "That email is already registered.",
         Error::Problem(422) | Error::Http(422) => "Check the fields and try again.",
         Error::Problem(429) | Error::Http(429) => "Too many attempts. Wait a minute and try again.",
@@ -121,6 +129,25 @@ fn message(error: Error) -> &'static str {
         _ => "Thread received an unexpected response. Try again.",
     }
 }
+fn new_password_error(password: &str) -> Option<&'static str> {
+    match password.chars().count() {
+        0 => Some("Enter a password."),
+        1..=7 => Some("Use at least 8 characters."),
+        8..=128 => None,
+        _ => Some("Use 128 characters or fewer."),
+    }
+}
+
+fn confirmation_error(password: &str, confirmation: &str) -> Option<&'static str> {
+    if confirmation.is_empty() {
+        Some("Enter your password again.")
+    } else if password != confirmation {
+        Some("Passwords don't match.")
+    } else {
+        None
+    }
+}
+
 pub(super) fn input(secure: bool) -> TextEdit {
     let mut value = TextEdit::default();
     value.set_single_line(true);
@@ -135,6 +162,7 @@ impl State {
             result: Latest::default(),
             screen: Screen::Starting,
             register: false,
+            field_issue: None,
             email: input(false),
             name: input(false),
             password: input(true),
@@ -152,6 +180,7 @@ impl State {
         }
     }
     fn wipe(&mut self) {
+        self.field_issue = None;
         self.password.text.zeroize();
         self.confirm_password.text.zeroize();
         self.password = input(true);
@@ -182,35 +211,64 @@ impl State {
             },
         );
     }
+    fn auth_issue(&self) -> Option<FieldIssue> {
+        let email = self.email.text.trim();
+        let name = self.name.text.trim();
+        if self.register
+            && (!(1..=80).contains(&name.chars().count()) || name.chars().any(char::is_control))
+        {
+            return Some((
+                "auth/name",
+                if name.is_empty() {
+                    "Enter your display name."
+                } else {
+                    "Use 80 characters or fewer and no control characters."
+                },
+            ));
+        }
+        let plausible_email = email.split_once('@').is_some_and(|(local, domain)| {
+            !local.is_empty()
+                && !domain.contains('@')
+                && domain
+                    .split_once('.')
+                    .is_some_and(|(name, suffix)| !name.is_empty() && !suffix.is_empty())
+        });
+        if email.is_empty() || (self.register && !plausible_email) {
+            return Some((
+                "auth/email",
+                if email.is_empty() {
+                    "Enter your email."
+                } else {
+                    "Enter an email address like name@example.com."
+                },
+            ));
+        }
+        let password = &self.password.text;
+        if !self.register {
+            return password
+                .is_empty()
+                .then_some(("auth/password", "Enter your password."));
+        }
+        if let Some(error) = new_password_error(password) {
+            return Some(("auth/password", error));
+        }
+        if let Some(error) = confirmation_error(password, &self.confirm_password.text) {
+            return Some(("auth/confirm-password", error));
+        }
+        None
+    }
+
     fn submit(&mut self) {
         if !matches!(self.screen, Screen::SignedOut) {
             return;
         }
+        self.field_issue = self.auth_issue();
+        self.notice = "";
+        if self.field_issue.is_some() {
+            return;
+        }
         let email = self.email.text.trim().to_owned();
         let name = self.name.text.trim().to_owned();
-        let secret = &self.password.text;
-        if email.is_empty() || !email.contains('@') || secret.is_empty() {
-            self.notice = "Enter an email and password.";
-            return;
-        }
-        if secret.len() > 512 {
-            self.notice = "The password is too long.";
-            return;
-        }
-        if self.register {
-            if !(1..=80).contains(&name.chars().count()) || name.chars().any(char::is_control) {
-                self.notice = "Enter a display name of 1 to 80 characters.";
-                return;
-            }
-            if !(15..=128).contains(&secret.chars().count()) {
-                self.notice = "Use 15 to 128 characters for your password.";
-                return;
-            }
-            if *secret != self.confirm_password.text {
-                self.notice = "Passwords do not match.";
-                return;
-            }
-        }
         let secret = Zeroizing::new(std::mem::take(&mut self.password.text));
         self.wipe();
         self.notice = "";
@@ -238,6 +296,7 @@ impl State {
                             Done::SaveFailed(account)
                         }
                     }
+                    Err(Error::Http(422) | Error::Problem(422)) => Done::Failure(Error::Http(401)),
                     Err(error) => Done::Failure(error),
                 }
             },
@@ -396,13 +455,33 @@ impl State {
         );
     }
 
+    fn security_issue(&self) -> Option<FieldIssue> {
+        let current = &self.current_password.text;
+        let new = &self.password.text;
+        if current.is_empty() {
+            return Some(("security/current", "Enter your current password."));
+        }
+        if current.len() > 512 {
+            return Some((
+                "security/current",
+                "Check your current password and try again.",
+            ));
+        }
+        if let Some(error) = new_password_error(new) {
+            return Some(("security/new", error));
+        }
+        if new == current {
+            return Some((
+                "security/new",
+                "Choose a different password from your current one.",
+            ));
+        }
+        confirmation_error(new, &self.confirm_password.text)
+            .map(|error| ("security/confirm", error))
+    }
+
     fn password_valid(&self) -> bool {
-        !self.password_uncertain
-            && !self.current_password.text.is_empty()
-            && self.current_password.text.len() <= 512
-            && (15..=128).contains(&self.password.text.chars().count())
-            && self.password.text != self.current_password.text
-            && self.password.text == self.confirm_password.text
+        !self.password_uncertain && self.security_issue().is_none()
     }
 
     fn change_password(&mut self) {
@@ -741,13 +820,34 @@ static EYE_OFF: rune::Icon = rune::Icon {
     body: include_str!("../assets/icons/phosphor/eye-slash.svg.inc"),
 };
 
+static EYE_BOLD: rune::Icon = rune::Icon {
+    name: "password-eye-bold",
+    view: 256.0,
+    body: include_str!("../assets/icons/phosphor/eye-bold.svg.inc"),
+};
+static EYE_OFF_BOLD: rune::Icon = rune::Icon {
+    name: "password-eye-off-bold",
+    view: 256.0,
+    body: include_str!("../assets/icons/phosphor/eye-slash-bold.svg.inc"),
+};
+
 pub(super) fn field(
     key: &'static str,
     label: &'static str,
     data: &TextEdit,
     edit: fn(&mut State) -> &mut TextEdit,
 ) -> El {
+    const EYE_SIZE: f32 = 26.0;
     let t = opencode(true);
+    let inset_eye = matches!(key, "auth/password" | "auth/confirm-password");
+    let password = matches!(
+        key,
+        "auth/password"
+            | "auth/confirm-password"
+            | "security/current"
+            | "security/new"
+            | "security/confirm"
+    );
     let input = text_input(data, rune::tok::TextStyle::new(14.0, 400.0).lh(20.0))
         .single_line()
         .align_y(rune::Align::Center)
@@ -759,17 +859,35 @@ pub(super) fn field(
         .shrink()
         .on_edit(edit)
         .on_submit(|s: &mut State, _| s.submit());
-    let mut control = row().w_full().gap(6.).child(controls::field(&t, input));
-    if matches!(
-        key,
-        "auth/password"
-            | "auth/confirm-password"
-            | "security/current"
-            | "security/new"
-            | "security/confirm"
-    ) {
+    let placeholder = match key {
+        "auth/name" => "Your display name",
+        "auth/email" => "name@example.com",
+        "auth/password" => "Enter your password",
+        "auth/confirm-password" | "security/confirm" => "Enter the password again",
+        "security/current" => "Enter your current password",
+        "security/new" => "Enter a new password",
+        _ => "",
+    };
+    let input = if placeholder.is_empty() {
+        input
+    } else {
+        input.placeholder(placeholder, t.muted)
+    };
+    let input = controls::field(&t, input);
+    let input = if inset_eye {
+        input.pr(EYE_SIZE + 10.)
+    } else {
+        input
+    };
+    let mut control = row().w_full().gap(6.).child(input);
+    if password {
         let revealed = data.is_revealed();
-        let glyph = if revealed { &EYE_OFF } else { &EYE };
+        let glyph = match (inset_eye, revealed) {
+            (true, false) => &EYE_BOLD,
+            (true, true) => &EYE_OFF_BOLD,
+            (false, false) => &EYE,
+            (false, true) => &EYE_OFF,
+        };
         let action = match (key, revealed) {
             ("auth/confirm-password" | "security/confirm", true) => "Hide password confirmation",
             ("auth/confirm-password" | "security/confirm", false) => "Show password confirmation",
@@ -780,28 +898,258 @@ pub(super) fn field(
             (_, true) => "Hide password",
             (_, false) => "Show password",
         };
-        control = control.child(
-            controls::icon_button(&t, action, rune::icon(glyph, 18.).color(t.muted))
-                .key(format!("{key}/visibility"))
-                .on_press(move |s: &mut State| {
-                    let field = edit(s);
-                    field.set_revealed(!field.is_revealed());
-                }),
-        );
+        let icon = rune::icon(glyph, 18.).color(t.muted);
+        let toggle = if inset_eye {
+            controls::inset_icon_button(&t, action, icon)
+                .size(EYE_SIZE, EYE_SIZE)
+                .pin(
+                    None,
+                    Some((controls::FIELD_HEIGHT - EYE_SIZE) / 2.),
+                    Some(4.),
+                    None,
+                )
+        } else {
+            controls::icon_button(&t, action, icon)
+        };
+        control = control.child(toggle.key(format!("{key}/visibility")).on_press(
+            move |s: &mut State| {
+                let field = edit(s);
+                field.set_revealed(!field.is_revealed());
+            },
+        ));
     }
     col()
         .key(format!("{key}/field"))
-        .gap(6.)
+        .gap(if key.starts_with("auth/") { 10. } else { 6. })
         .child(text(label).font(type_::LABEL).color(t.text))
         .child(control)
 }
-fn view(s: &State, _: &mut Cx<State>) -> El {
+static THREAD_MARK: rune::Icon = rune::Icon {
+    name: "thread-mark-light",
+    view: 1024.,
+    body: include_str!("../assets/icons/thread-mark-light.svg.inc"),
+};
+
+fn field_feedback(field: El, key: &str, issue: &FieldFeedback) -> El {
+    let group = col()
+        .key(format!("{key}/group"))
+        .w_full()
+        .gap(6.)
+        .child(field);
+    let Some((_, message)) = issue.submitted.filter(|(target, _)| *target == key) else {
+        return group;
+    };
+    let feedback = note(message)
+        .color(opencode(true).danger)
+        .wrap()
+        .w_full()
+        .key(format!("{key}/feedback"));
+    // Keep the same space until the next submission so the form stays put while editing.
+    group.child(if issue.current.is_some_and(|(target, _)| target == key) {
+        feedback.role("status")
+    } else {
+        feedback.opacity(0.).a11y_hidden()
+    })
+}
+
+static TOAST_CLOSE: rune::Icon = rune::Icon {
+    name: "toast-close",
+    view: 256.,
+    body: include_str!("../assets/icons/phosphor/x-bold.svg.inc"),
+};
+
+fn notice_toast(key: &'static str, message: &str) -> El {
+    let t = opencode(true);
+    let (top, bottom) = if key == "auth/notice" {
+        (Some(16.), None)
+    } else {
+        (None, Some(32.))
+    };
+    row()
+        .key(key)
+        .pin(None, top, Some(16.), bottom)
+        .w(272.)
+        .padding(12.)
+        .gap(12.)
+        .center_y()
+        .radius(controls::PANEL_RADIUS)
+        .fill(t.layer)
+        .border(1., t.border)
+        .child(
+            note(message)
+                .color(t.text)
+                .wrap()
+                .grow(1.)
+                .shrink()
+                .min_w(0.)
+                .role("status"),
+        )
+        .child(
+            controls::inset_icon_button(
+                &t,
+                "Dismiss notification",
+                rune::icon(&TOAST_CLOSE, 14.).color(t.muted),
+            )
+            .size(24., 24.)
+            .key(format!("{key}/dismiss"))
+            .on_press(State::clear_notice),
+        )
+}
+
+fn signed_out(s: &State, compact: bool) -> El {
+    let t = opencode(true);
+    let (heading, prompt, switch, submit) = if s.register {
+        (
+            "Create your account",
+            "Already have an account?",
+            "Log in",
+            "Create account",
+        )
+    } else {
+        (
+            "Log in to Thread",
+            "Don't have an account?",
+            "Sign up",
+            "Log in",
+        )
+    };
+    let header = col()
+        .w_full()
+        .center()
+        .gap(if compact { 12. } else { 18. })
+        .child(
+            rune::icon(&THREAD_MARK, if compact { 42. } else { 48. })
+                .key("auth/thread-mark")
+                .a11y_hidden(),
+        )
+        .child(auth_heading(heading));
+    let issue = &FieldFeedback {
+        submitted: s.field_issue,
+        current: s.field_issue.and_then(|_| s.auth_issue()),
+    };
+    let mut form = col().w_full().gap(if compact { 14. } else { 18. });
+    if s.register {
+        form = form.child(field_feedback(
+            field("auth/name", "Display name", &s.name, |s| &mut s.name),
+            "auth/name",
+            issue,
+        ));
+    }
+    form = form
+        .child(field_feedback(
+            field("auth/email", "Email", &s.email, |s| &mut s.email),
+            "auth/email",
+            issue,
+        ))
+        .child(field_feedback(
+            field("auth/password", "Password", &s.password, |s| {
+                &mut s.password
+            }),
+            "auth/password",
+            issue,
+        ));
+    if s.register {
+        form = form.child(field_feedback(
+            field(
+                "auth/confirm-password",
+                "Confirm password",
+                &s.confirm_password,
+                |s| &mut s.confirm_password,
+            ),
+            "auth/confirm-password",
+            issue,
+        ));
+    }
+    form = form.child(button("auth/submit", submit, true, State::submit).h(controls::FIELD_HEIGHT));
+    let footer = row().w_full().center().gap(4.).child(note(prompt)).child(
+        controls::link_button(&t, switch)
+            .key("auth/switch")
+            .on_press(|s: &mut State| {
+                s.wipe();
+                s.notice = "";
+                s.register = !s.register;
+            }),
+    );
+    col()
+        .w(320.)
+        .shrink()
+        .gap(if compact { 20. } else { 28. })
+        .child(header)
+        .child(form.child(footer))
+}
+
+fn auth_heading(heading: &str) -> El {
+    row().w_full().center().child(
+        text(heading)
+            .key("auth/heading")
+            .role("heading")
+            .font(rune::tok::TextStyle::new(28., 700.).lh(36.))
+            .color(opencode(true).text),
+    )
+}
+
+fn recovery(keyring_unavailable: bool) -> El {
+    let heading = if keyring_unavailable {
+        "Keyring unavailable"
+    } else {
+        "Session not restored"
+    };
+    let mut actions = col().w_full().gap(18.).child(
+        row()
+            .w_full()
+            .gap(12.)
+            .child(
+                button("auth/retry", "Retry", true, |s| s.restore(false))
+                    .w(0.)
+                    .grow(1.),
+            )
+            .child(
+                button("auth/login", "Back to log in", false, |s| {
+                    s.screen = Screen::SignedOut
+                })
+                .w(0.)
+                .grow(1.),
+            ),
+    );
+    if !keyring_unavailable {
+        actions = actions.child(
+            row().w_full().center().child(
+                controls::link_button(&opencode(true), "Remove local session")
+                    .key("auth/forget")
+                    .on_press(State::forget),
+            ),
+        );
+    }
+    col()
+        .w(320.)
+        .shrink()
+        .gap(28.)
+        .child(auth_heading(heading))
+        .child(actions)
+}
+
+fn view(s: &State, cx: &mut Cx<State>) -> El {
     let t = opencode(true);
     let root = col().w_full().h_full().fill(t.background);
     if let Screen::SignedIn(account) = &s.screen {
-        return root.child(shell(s, account));
+        let root = root.child(shell(s, account));
+        return if s.notice.is_empty() {
+            root
+        } else {
+            root.child(notice_toast("shell/notice", s.notice))
+        };
     }
-    let mut panel = col()
+    if matches!(s.screen, Screen::SignedOut) {
+        let root = root
+            .center()
+            .child(signed_out(s, cx.window_size().1 < 560.));
+        return if s.notice.is_empty() {
+            root
+        } else {
+            root.child(notice_toast("auth/notice", s.notice))
+        };
+    }
+    let panel = col()
         .key("auth/panel")
         .w(360.)
         .shrink()
@@ -813,19 +1161,10 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     let screen = match &s.screen {
         Screen::Starting => panel.child(title("Starting Thread")),
         Screen::Busy(stage) => panel.child(title(match stage { Pending::Initialize => "Checking saved credentials", Pending::Restore => "Restoring session", Pending::Register => "Creating account", Pending::SignIn => "Signing in", Pending::ProfileLoad => "Loading profile", Pending::ProfileSave => "Saving profile", Pending::Workspaces => "Contacting workspaces", Pending::Boards => "Contacting boards", Pending::PasswordChange => "Changing password", Pending::Sessions => "Checking sessions", Pending::SignOut => "Ending session" })),
-        Screen::RestoreFailed => panel.child(title("Could not restore session")).child(note("Retry to keep your saved credential. Removing it here does not revoke the remote session.")).child(button("auth/retry", "Retry", true, |s| s.restore(false))).child(button("auth/forget", "Remove saved session", false, State::forget)).child(button("auth/login", "Back to sign in", false, |s| s.screen = Screen::SignedOut)),
-        Screen::StorageFailed => panel.child(title("Keyring unavailable")).child(note("Unlock your system keyring to restore a session, or sign in again.")).child(button("auth/retry", "Retry", true, |s| s.restore(false))).child(button("auth/login", "Back to sign in", false, |s| s.screen = Screen::SignedOut)),
+        Screen::RestoreFailed => recovery(false),
+        Screen::StorageFailed => recovery(true),
         Screen::SaveFailed(_) => panel.child(title("Session could not be saved")).child(note("Your keyring did not accept the credential. A memory-only session ends when Thread closes.")).child(button("auth/memory", "Continue in memory", true, |s| { if let Screen::SaveFailed(account) = std::mem::replace(&mut s.screen, Screen::SignedOut) { s.page = Page::Home; s.notice = ""; s.sessions = None; s.screen = Screen::SignedIn(account); s.workspace_fetch(Target::Home(0)); } })).child(button("auth/cancel", "Revoke and return", false, |s| s.action(None))),
-        Screen::SignedOut => {
-            panel = panel.child(title(if s.register { "Create account" } else { "Sign in" }));
-            if s.register { panel = panel.child(field("auth/name", "Display name", &s.name, |s| &mut s.name)); }
-            panel = panel.child(field("auth/email", "Email", &s.email, |s| &mut s.email)).child(field("auth/password", "Password", &s.password, |s| &mut s.password));
-            if s.register { panel = panel.child(field("auth/confirm-password", "Confirm password", &s.confirm_password, |s| &mut s.confirm_password)); }
-            panel.child(button("auth/submit", if s.register { "Create account" } else { "Sign in" }, true, State::submit))
-                .child(button("auth/switch", if s.register { "Back to sign in" } else { "Create an account" }, false, |s| { s.wipe(); s.notice = ""; s.register = !s.register; }))
-                .child(note(s.notice).wrap().key("auth/notice"))
-        }
-        Screen::SignedIn(_) => unreachable!(),
+        Screen::SignedOut | Screen::SignedIn(_) => unreachable!(),
     };
     root.center().child(screen)
 }
@@ -991,9 +1330,6 @@ fn shell(s: &State, account: &Account) -> El {
             s.confirm = Some(Confirm::Local)
         }));
     }
-    if !s.notice.is_empty() {
-        content = content.child(note(s.notice).wrap().key("shell/notice"));
-    }
     shell_layout(sidebar, content)
 }
 
@@ -1088,40 +1424,44 @@ fn security_settings(s: &State) -> El {
             |s| s.confirm = Some(Confirm::Local),
         ));
     }
+    let issue = &FieldFeedback {
+        submitted: s.field_issue,
+        current: s.field_issue.and_then(|_| s.security_issue()),
+    };
     panel
-        .child(field(
+        .child(field_feedback(
+            field(
+                "security/current",
+                "Current password",
+                &s.current_password,
+                |s| &mut s.current_password,
+            ),
             "security/current",
-            "Current password",
-            &s.current_password,
-            |s| &mut s.current_password,
+            issue,
         ))
-        .child(field("security/new", "New password", &s.password, |s| {
-            &mut s.password
-        }))
-        .child(field(
-            "security/confirm",
-            "Confirm new password",
-            &s.confirm_password,
-            |s| &mut s.confirm_password,
-        ))
-        .child(note(
-            "Use 15–128 characters and choose a different password.",
-        ))
-        .child(note(
-            if !s.confirm_password.text.is_empty() && s.password.text != s.confirm_password.text {
-                "New passwords do not match."
-            } else {
-                ""
-            },
-        ))
-        .child(controls::enabled(
-            button("security/change", "Change password", true, |s| {
-                if s.password_valid() {
-                    s.confirm = Some(Confirm::PasswordChange);
-                }
+        .child(field_feedback(
+            field("security/new", "New password", &s.password, |s| {
+                &mut s.password
             }),
-            s.password_valid(),
+            "security/new",
+            issue,
         ))
+        .child(field_feedback(
+            field(
+                "security/confirm",
+                "Confirm new password",
+                &s.confirm_password,
+                |s| &mut s.confirm_password,
+            ),
+            "security/confirm",
+            issue,
+        ))
+        .child(button("security/change", "Change password", true, |s| {
+            s.field_issue = s.security_issue();
+            if s.password_valid() {
+                s.confirm = Some(Confirm::PasswordChange);
+            }
+        }))
 }
 
 #[cfg(test)]
@@ -1133,6 +1473,30 @@ mod tests {
     }
 
     #[test]
+    fn password_policy_counts_unicode_only_when_setting_a_password() {
+        assert_eq!(
+            new_password_error(&"🔒".repeat(7)),
+            Some("Use at least 8 characters.")
+        );
+        assert_eq!(new_password_error(&"🔒".repeat(8)), None);
+        assert_eq!(new_password_error(&"🔒".repeat(128)), None);
+        assert_eq!(
+            new_password_error(&"🔒".repeat(129)),
+            Some("Use 128 characters or fewer.")
+        );
+        let mut s = state();
+        s.email.text = "fixture@example.test".into();
+        s.password.text = "old".into();
+        assert_eq!(s.auth_issue(), None);
+        s.register = true;
+        s.name.text = "Fixture".into();
+        assert_eq!(
+            s.auth_issue(),
+            Some(("auth/password", "Use at least 8 characters."))
+        );
+    }
+
+    #[test]
     fn registration_mismatch_stays_local_and_success_clears_the_form_mode() {
         let mut s = state();
         s.screen = Screen::SignedOut;
@@ -1141,7 +1505,11 @@ mod tests {
         s.email.text = "fixture@example.test".into();
         s.password.text = "synthetic test password".into();
         s.submit();
-        assert_eq!(s.notice, "Passwords do not match.");
+        assert!(s.field_issue.is_some() && s.notice.is_empty());
+        assert_eq!(
+            s.auth_issue(),
+            Some(("auth/confirm-password", "Enter your password again."))
+        );
         assert!(!s.result.is_busy());
         s.wipe();
         s.apply_result(Done::Registered);
@@ -1185,6 +1553,92 @@ mod tests {
             Screen::SignedIn(a) => &a.user,
             _ => unreachable!(),
         }));
+    }
+
+    #[test]
+    fn typing_email_after_validation_keeps_the_signup_form_still() {
+        let mut state = state();
+        state.screen = Screen::SignedOut;
+        state.register = true;
+        state.name.text = "Fixture".into();
+        state.email.text = "demo".into();
+        state.submit();
+        let mut rt = rune::Runtime::new(
+            state,
+            view,
+            (480., 508.),
+            rune::Env {
+                system_dark: true,
+                scale: 1.,
+            },
+        );
+        rt.frame(0.0);
+        let email = rt.find("auth/email").unwrap();
+        let password = rt.find("auth/password").unwrap();
+        let submit = rt.find("auth/submit").unwrap();
+        rt.pointer_down(email.0, email.1);
+        rt.pointer_up(email.0, email.1);
+        rt.key(rune::KeyEvent::from(rune::Key::End));
+        for (index, ch) in "@example.test".chars().enumerate() {
+            rt.key(rune::KeyEvent::from(rune::Key::Text(ch.to_string())));
+            rt.frame((index + 1) as f64 * 0.016);
+            assert_eq!(rt.find("auth/email"), Some(email));
+            assert_eq!(rt.find("auth/password"), Some(password));
+            assert_eq!(rt.find("auth/submit"), Some(submit));
+        }
+        assert_eq!(rt.state.email.text, "demo@example.test");
+        assert_eq!(
+            rt.state.auth_issue(),
+            Some(("auth/password", "Enter a password."))
+        );
+    }
+
+    #[test]
+    fn auth_switch_supports_keyboard_and_pointer() {
+        let mut state = state();
+        state.screen = Screen::SignedOut;
+        let mut rt = rune::Runtime::new(
+            state,
+            view,
+            (620., 560.),
+            rune::Env {
+                system_dark: true,
+                scale: 1.,
+            },
+        );
+        rt.frame(0.0);
+        assert!(rt.find("auth/name").is_none());
+        for (index, key) in [
+            "auth/email",
+            "auth/password",
+            "auth/password/visibility",
+            "auth/submit",
+            "auth/switch",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            rt.key(rune::KeyEvent::from(rune::Key::Tab));
+            rt.frame((index + 1) as f64 * 0.016);
+            assert!(
+                rt.elements()
+                    .iter()
+                    .any(|element| { element.key.as_deref() == Some(key) && element.focused })
+            );
+        }
+        let space = rune::KeyEvent::from(rune::Key::Text(" ".into()));
+        rt.key(space.clone());
+        rt.key_up(space);
+        rt.frame(0.096);
+        assert!(rt.state.register);
+        assert!(rt.find("auth/confirm-password").is_some());
+
+        let (x, y) = rt.find("auth/switch").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.112);
+        assert!(!rt.state.register);
+        assert!(rt.find("auth/confirm-password").is_none());
     }
 
     #[test]

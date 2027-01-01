@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Thread
+Exec=thread-desktop
+Icon=thread-desktop
+StartupWMClass=thread-desktop
+Categories=Office;ProjectManagement;
