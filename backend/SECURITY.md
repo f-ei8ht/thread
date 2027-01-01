@@ -61,6 +61,7 @@ Application request logs contain route patterns and generated request IDs, not r
 
 - Verify public HTTPS, certificate validation and renewal, and browser cookie and CSRF behavior over the deployed origin. If deploying behind Nginx, establish and test immediate-peer trust and prevent spoofed forwarded metadata before using it for client identity. Keep Blood and PostgreSQL private.
 - Verify production PostgreSQL transport and authentication independently. Remote connections require verified encryption with certificate and hostname validation. Do not rely on Blood 0.0.25's unaudited TLS or cryptography for production. Use separate least-privilege roles and a tested backup and restore process.
+- Revisit the local-development minimum of 8 characters for new passwords. [NIST SP 800-63B-4](https://pages.nist.gov/800-63-4/sp800-63b.html#passwords) requires 15 for password-only authentication and allows 8 when passwords are used with MFA. Add a common or compromised password blocklist before public deployment.
 - Add email verification and password recovery. Review registration's `409` enumeration risk and add public abuse controls; the local process quotas and dummy password verification are not production defenses.
 - Define and test retention and bounded cleanup for expired and revoked sessions before public traffic. These rows cannot authenticate but accumulate in persistent databases. For local development, use a disposable database and reset it when fixtures are no longer needed.
 

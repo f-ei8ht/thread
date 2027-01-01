@@ -11,8 +11,8 @@ test "registration validates normalized email and Unicode character boundaries" 
     for email in ["é@example.test", "user@example", "a..b@example.test", "person@bad-.test", "user@hi..test"] {
         assert !valid_email(email)
     }
-    assert !valid_password(repeat_fixture("🔒", 14))
-    assert valid_password(repeat_fixture("🔒", 15))
+    assert !valid_password(repeat_fixture("🔒", 7))
+    assert valid_password(repeat_fixture("🔒", 8))
     assert valid_password(repeat_fixture("x", 64))
     assert valid_password(repeat_fixture("🔒", 128))
     assert !valid_password(repeat_fixture("x", 129))

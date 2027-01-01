@@ -8,7 +8,7 @@ priv fn within_chars(value: str, min: u64, max: u64) -> bool {
 }
 
 priv fn valid_password(password: str) -> bool {
-    within_chars(password, 15, 128)
+    within_chars(password, 8, 128)
 }
 
 pub fn valid_display_name(name: str) -> bool {

@@ -24,7 +24,7 @@ test "registration rejects invalid input without disclosing request values" {
             r#"{"email":17,"password":"private-fixture-password","display_name":"Fixture"}"#,
             r#"{"email":"person@example.test","password":"private-fixture-password"}"#,
             r#"{"email":"person@-host.test","password":"private-fixture-password","display_name":"Fixture"}"#,
-            r#"{"email":"person@example.test","password":"too-short","display_name":"Fixture"}"#,
+            r#"{"email":"person@example.test","password":"short","display_name":"Fixture"}"#,
             r#"{"email":"person@example.test","password":"private-fixture-password","display_name":"  "}"#,
         ] {
             let response = http.call_req(register_request(body), backend.server.http_limits())
